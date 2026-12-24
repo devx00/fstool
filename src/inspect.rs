@@ -205,6 +205,47 @@ macro_rules! detected {
     }};
 }
 
+/// A read-only image reader that `inspect` drives purely through
+/// [`crate::fs::Filesystem`]: how to recognise it and how to open it.
+// The table is empty in a build without any of these readers.
+#[allow(dead_code)]
+struct ReaderSpec {
+    kind: FsKind,
+    name: &'static str,
+    /// The signature sits at a fixed offset and is long enough to outrank
+    /// the two-byte superblock checks. Scanned and heuristic formats are
+    /// probed after every backend with a firm signature.
+    early: bool,
+    probe: fn(&mut dyn BlockDevice) -> Result<bool>,
+    open: fn(&mut dyn BlockDevice) -> Result<Box<dyn crate::fs::Filesystem + Send>>,
+}
+
+/// The [`READERS`] entry for `$ty`, which exposes `probe` and `open`.
+#[allow(unused_macros)]
+macro_rules! reader {
+    ($variant:ident, $name:literal, $early:literal, $ty:path) => {
+        ReaderSpec {
+            kind: FsKind::$variant,
+            name: $name,
+            early: $early,
+            probe: <$ty>::probe,
+            open: |dev| Ok(Box::new(<$ty>::open(dev)?)),
+        }
+    };
+}
+
+/// Probed in order within each `early` class.
+static READERS: &[ReaderSpec] = &[];
+
+fn probe_readers(dev: &mut dyn BlockDevice, early: bool) -> Result<Option<FsKind>> {
+    for reader in READERS.iter().filter(|r| r.early == early) {
+        if (reader.probe)(dev)? {
+            return Ok(Some(reader.kind));
+        }
+    }
+    Ok(None)
+}
+
 /// Probe `dev` to decide which filesystem it carries. Reads only sector 0
 /// and the ext superblock at byte 1024; no mutation, no full open.
 pub fn detect_fs(dev: &mut dyn BlockDevice) -> Result<FsKind> {
@@ -230,6 +271,10 @@ pub fn detect_fs(dev: &mut dyn BlockDevice) -> Result<FsKind> {
     // NTFS: "NTFS    " at offset 3 of LBA 0.
     if &bs[3..11] == b"NTFS    " {
         detected!("ntfs", Ntfs, "NTFS");
+    }
+
+    if let Some(kind) = probe_readers(dev, true)? {
+        return Ok(kind);
     }
 
     // FAT12 / FAT16 have no magic string at all — their flavour follows
@@ -423,6 +468,10 @@ pub fn detect_fs(dev: &mut dyn BlockDevice) -> Result<FsKind> {
         }
     }
 
+    if let Some(kind) = probe_readers(dev, false)? {
+        return Ok(kind);
+    }
+
     // SEA ARC: no string magic — first byte 0x1A then a method byte in
     // 1..=11. Heuristic, so it is checked last to avoid shadowing a real
     // filesystem whose sector 0 happens to start with 0x1A.
@@ -542,6 +591,13 @@ pub enum AnyFs {
     /// Single-device, read-only Btrfs.
     #[cfg(feature = "btrfs")]
     Btrfs(Box<Btrfs>),
+    /// A read-only image reader from the `READERS` table, driven entirely
+    /// through [`crate::fs::Filesystem`].
+    Reader {
+        kind: FsKind,
+        name: &'static str,
+        fs: Box<dyn crate::fs::Filesystem + Send>,
+    },
 }
 
 impl AnyFs {
@@ -696,6 +752,19 @@ impl AnyFs {
                 FsKind::Sit,
                 "sit",
             )),
+            // Every remaining kind is a table-driven reader; the arm is
+            // unreachable in a build without any of them.
+            #[allow(unreachable_patterns)]
+            kind => {
+                let reader = READERS.iter().find(|r| r.kind == kind).ok_or_else(|| {
+                    crate::Error::Unsupported(format!("inspect: no reader for {kind:?}"))
+                })?;
+                Ok(Self::Reader {
+                    kind,
+                    name: reader.name,
+                    fs: (reader.open)(dev)?,
+                })
+            }
         }
     }
 
@@ -769,6 +838,7 @@ impl AnyFs {
             Self::Tar(_) => FsKind::Tar,
             #[cfg(feature = "btrfs")]
             Self::Btrfs(_) => FsKind::Btrfs,
+            Self::Reader { kind, .. } => *kind,
             #[cfg(feature = "erofs")]
             Self::Erofs(_) => FsKind::Erofs,
             #[cfg(feature = "xfs")]
@@ -822,6 +892,7 @@ impl AnyFs {
             Self::Tar(tar) => tar.list_path(dev, path),
             #[cfg(feature = "btrfs")]
             Self::Btrfs(btrfs) => btrfs.list_path(dev, path),
+            Self::Reader { fs, .. } => fs.list(dev, Path::new(path)),
             #[cfg(feature = "erofs")]
             Self::Erofs(erofs) => erofs.list_path(dev, path),
             #[cfg(feature = "xfs")]
@@ -999,6 +1070,10 @@ impl AnyFs {
                 let mut r = btrfs.open_file_reader(dev, path)?;
                 pump(&mut r, out, &mut buf)
             }
+            Self::Reader { fs, .. } => {
+                let mut r = fs.read_file(dev, Path::new(path))?;
+                pump(&mut r, out, &mut buf)
+            }
             #[cfg(feature = "erofs")]
             Self::Erofs(erofs) => {
                 let mut r = erofs.open_file_reader(dev, path)?;
@@ -1123,6 +1198,7 @@ impl AnyFs {
             Self::Tar(tar) => Ok(Box::new(tar.open_file_reader(dev, path)?)),
             #[cfg(feature = "btrfs")]
             Self::Btrfs(btrfs) => Ok(Box::new(btrfs.open_file_reader(dev, path)?)),
+            Self::Reader { fs, .. } => fs.read_file(dev, Path::new(path)),
             #[cfg(feature = "erofs")]
             Self::Erofs(erofs) => Ok(Box::new(erofs.open_file_reader(dev, path)?)),
             #[cfg(feature = "xfs")]
@@ -1191,29 +1267,7 @@ impl AnyFs {
             Self::Hfs(hfs) => Ok(Box::new(hfs.open_resource_fork_reader(dev, path)?)),
             #[cfg(feature = "hfs-plus")]
             Self::HfsPlus(hfs) => Ok(Box::new(hfs.open_resource_fork_reader(dev, path)?)),
-            // Every backend other than HFS / HFS+ — the arm is compiled out
-            // when none of those is present, since it would be unreachable.
-            #[cfg(any(
-                feature = "ext",
-                feature = "fat",
-                feature = "tar",
-                feature = "xfs",
-                feature = "erofs",
-                feature = "btrfs",
-                feature = "exfat",
-                feature = "affs",
-                feature = "littlefs",
-                feature = "apfs",
-                feature = "ntfs",
-                feature = "f2fs",
-                feature = "cramfs",
-                feature = "squashfs",
-                feature = "iso9660",
-                feature = "grf",
-                feature = "archive",
-                feature = "ramfs",
-                feature = "udf",
-            ))]
+            // Every backend other than HFS / HFS+.
             _ => Err(crate::Error::Unsupported(
                 "resource forks are only supported on HFS / HFS+".into(),
             )),
@@ -1339,6 +1393,7 @@ impl AnyFs {
             Self::Squashfs(f) => crate::fs::Filesystem::access_mode(f.as_ref()),
             #[cfg(feature = "btrfs")]
             Self::Btrfs(f) => crate::fs::Filesystem::access_mode(f.as_ref()),
+            Self::Reader { fs, .. } => fs.access_mode(),
             #[cfg(feature = "erofs")]
             Self::Erofs(f) => crate::fs::Filesystem::access_mode(f.as_ref()),
             #[cfg(feature = "xfs")]
@@ -1386,6 +1441,7 @@ impl AnyFs {
             Self::Squashfs(sq) => crate::fs::Filesystem::mutation_capability(sq.as_ref()),
             #[cfg(feature = "btrfs")]
             Self::Btrfs(x) => crate::fs::Filesystem::mutation_capability(x.as_ref()),
+            Self::Reader { fs, .. } => fs.mutation_capability(),
             #[cfg(feature = "erofs")]
             Self::Erofs(x) => crate::fs::Filesystem::mutation_capability(x.as_ref()),
             #[cfg(feature = "xfs")]
@@ -1440,6 +1496,7 @@ impl AnyFs {
             Self::Squashfs(sq) => crate::fs::Filesystem::clone_capability(sq.as_ref()),
             #[cfg(feature = "btrfs")]
             Self::Btrfs(x) => crate::fs::Filesystem::clone_capability(x.as_ref()),
+            Self::Reader { fs, .. } => fs.clone_capability(),
             #[cfg(feature = "erofs")]
             Self::Erofs(x) => crate::fs::Filesystem::clone_capability(x.as_ref()),
             #[cfg(feature = "xfs")]
@@ -1553,6 +1610,7 @@ impl AnyFs {
             Self::Squashfs(sq) => sq.as_mut(),
             #[cfg(feature = "btrfs")]
             Self::Btrfs(x) => x.as_mut(),
+            Self::Reader { fs, .. } => fs.as_mut(),
             #[cfg(feature = "erofs")]
             Self::Erofs(x) => x.as_mut(),
             #[cfg(feature = "xfs")]
@@ -1641,6 +1699,7 @@ impl AnyFs {
             Self::Tar(_) => "tar",
             #[cfg(feature = "btrfs")]
             Self::Btrfs(_) => "btrfs",
+            Self::Reader { name, .. } => name,
             #[cfg(feature = "erofs")]
             Self::Erofs(_) => "erofs",
             #[cfg(feature = "xfs")]
@@ -1763,6 +1822,7 @@ impl AnyFs {
             Self::Tar(b) => b,
             #[cfg(feature = "btrfs")]
             Self::Btrfs(b) => b,
+            Self::Reader { fs, .. } => fs,
             #[cfg(feature = "erofs")]
             Self::Erofs(b) => b,
             #[cfg(feature = "xfs")]

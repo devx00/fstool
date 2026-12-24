@@ -3,6 +3,22 @@
 #[allow(unused_macros)]
 macro_rules! readonly_filesystem {
     ($ty:ident, $kind:literal) => {
+        readonly_filesystem!(@impl $ty, $kind, {});
+    };
+    // For a reader with extended attributes: `$ty::xattrs(&mut self, dev,
+    // path: &str) -> Result<Vec<XattrPair>>` backs `list_xattrs`.
+    ($ty:ident, $kind:literal, xattrs) => {
+        readonly_filesystem!(@impl $ty, $kind, {
+            fn list_xattrs(
+                &mut self,
+                dev: &mut dyn BlockDevice,
+                path: &Path,
+            ) -> Result<Vec<crate::fs::XattrPair>> {
+                self.xattrs(dev, utf8(path)?)
+            }
+        });
+    };
+    (@impl $ty:ident, $kind:literal, { $($extra:tt)* }) => {
         mod api {
             use super::$ty;
             use crate::block::BlockDevice;
@@ -116,6 +132,7 @@ macro_rules! readonly_filesystem {
                 fn flush(&mut self, _: &mut dyn BlockDevice) -> Result<()> {
                     Ok(())
                 }
+                $($extra)*
             }
         }
     };
