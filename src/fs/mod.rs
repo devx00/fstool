@@ -47,9 +47,13 @@ pub(crate) mod dir_batch;
 // Another backend that works with or without a heap.
 #[cfg(feature = "exfat")]
 pub mod exfat;
-#[cfg(any(feature = "btrfs", feature = "erofs"))]
+#[cfg(feature = "std")]
 #[macro_use]
 mod readonly;
+#[cfg(feature = "android-boot")]
+pub mod android_boot;
+#[cfg(feature = "android-payload")]
+pub mod android_payload;
 #[cfg(feature = "btrfs")]
 pub mod btrfs;
 #[cfg(feature = "erofs")]
@@ -58,6 +62,47 @@ pub mod erofs;
 pub mod ext;
 #[cfg(all(feature = "alloc", feature = "f2fs"))]
 pub mod f2fs;
+#[cfg(feature = "fscrypt")]
+#[allow(dead_code)]
+pub(crate) mod fscrypt;
+#[cfg(feature = "jffs2")]
+pub mod jffs2;
+#[cfg(feature = "jfs")]
+pub mod jfs;
+#[cfg(feature = "minix")]
+pub mod minix;
+#[cfg(feature = "nilfs2")]
+pub mod nilfs2;
+#[cfg(feature = "qnx4")]
+pub mod qnx4;
+#[cfg(feature = "qnx6")]
+pub mod qnx6;
+#[cfg(feature = "qnx-efs")]
+pub mod qnx_efs;
+#[cfg(feature = "qnx-etfs")]
+pub mod qnx_etfs;
+#[cfg(feature = "qnx-ifs")]
+pub mod qnx_ifs;
+#[cfg(feature = "reiserfs")]
+pub mod reiserfs;
+#[cfg(feature = "romfs")]
+pub mod romfs;
+#[cfg(feature = "spiffs")]
+pub mod spiffs;
+#[cfg(feature = "trx")]
+pub mod trx;
+#[cfg(feature = "ubifs")]
+pub mod ubifs;
+#[cfg(feature = "uboot")]
+pub mod uboot;
+#[cfg(feature = "ufs")]
+pub mod ufs;
+#[cfg(feature = "wim")]
+pub mod wim;
+#[cfg(feature = "yaffs")]
+pub mod yaffs;
+#[cfg(feature = "zfs")]
+pub mod zfs;
 // One of the two backends that work with or without a heap.
 #[cfg(feature = "fat")]
 pub mod fat;

@@ -289,6 +289,37 @@ archive = ["std", "dep:charcode"]
 # adapter build on.
 ramfs = ["std"]
 
+# Internal helpers shared by several readers; not formats themselves.
+fscrypt = ["std", "dep:purecrypto"]
+xml = ["std"]
+
+# Read-only image readers. Each stands alone; codecs and ciphers a format
+# needs are listed on its own line.
+ufs = ["std"]
+zfs = ["std"]
+minix = ["std"]
+reiserfs = ["std"]
+jfs = ["std"]
+nilfs2 = ["std"]
+spiffs = ["std"]
+yaffs = ["std"]
+qnx4 = ["std"]
+qnx6 = ["std"]
+qnx-ifs = ["std"]
+qnx-efs = ["std"]
+qnx-etfs = ["std"]
+ubifs = ["std"]
+jffs2 = ["std"]
+romfs = ["std"]
+wim = ["std"]
+uboot = ["std"]
+trx = ["std"]
+android-boot = ["std"]
+android-payload = ["std"]
+rpm = ["archive"]
+deb = ["archive"]
+xar = ["archive"]
+
 # ---------------------------------------------------------------------
 # Disk-image containers — the `BlockDevice` layers between a host file
 # and the filesystem inside it. All `std`.
@@ -307,6 +338,17 @@ diskcopy = ["std"]
 # Apple sparse images: `.sparseimage` (SPRS v3) and `.sparsebundle`
 # directories, read/write, with explicit resize and zero-band compaction.
 sparse-image = ["std"]
+# Legacy and third-party virtual disks, read-only.
+vhd = ["std"]
+vdi = ["std"]
+parallels = ["std"]
+# UBI volume layer over raw NAND/NOR dumps.
+ubi = ["std"]
+# Android dynamic-partition `super` images and block-based OTA payloads.
+android-super = ["std"]
+android-block-ota = ["std"]
+# Intel HEX, Motorola S-record and TI-TXT encodings of a binary image.
+text-image = ["std"]
 
 # The TOML spec engine: `spec::Spec`, `spec::build`, and
 # `OptionMap::merge_toml` — everything that turns a `.toml` file into an

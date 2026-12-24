@@ -41,6 +41,10 @@ use crate::Result;
 
 #[cfg(feature = "std")]
 pub mod android;
+#[cfg(feature = "android-block-ota")]
+pub mod android_block_ota;
+#[cfg(feature = "android-super")]
+pub mod android_super;
 #[cfg(feature = "std")]
 pub mod crash_inject;
 #[cfg(feature = "diskcopy")]
@@ -58,6 +62,8 @@ mod locked_file;
 #[cfg(feature = "luks")]
 pub mod luks;
 pub mod memory;
+#[cfg(feature = "parallels")]
+pub mod parallels;
 #[cfg(feature = "qcow2")]
 pub mod qcow2;
 #[cfg(any(feature = "qcow2", feature = "sparse-image"))]
@@ -68,6 +74,14 @@ pub mod sliced;
 pub mod sparse;
 #[cfg(feature = "std")]
 pub mod split;
+#[cfg(feature = "text-image")]
+pub mod text_image;
+#[cfg(feature = "ubi")]
+pub mod ubi;
+#[cfg(feature = "vdi")]
+pub mod vdi;
+#[cfg(feature = "vhd")]
+pub mod vhd;
 #[cfg(feature = "vhdx")]
 pub mod vhdx;
 #[cfg(feature = "std")]

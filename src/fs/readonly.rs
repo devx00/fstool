@@ -1,4 +1,6 @@
 //! Implement the common adapter for immutable, seekable image readers.
+// A build may enable `std` without any reader that uses the adapter.
+#[allow(unused_macros)]
 macro_rules! readonly_filesystem {
     ($ty:ident, $kind:literal) => {
         mod api {

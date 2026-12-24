@@ -151,6 +151,10 @@ pub mod tree;
 /// `wasm` feature; see `src/wasm.rs`.
 #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
 pub mod wasm;
+/// Minimal XML pull parser for the containers that embed XML metadata.
+#[cfg(feature = "xml")]
+#[allow(dead_code)]
+pub(crate) mod xml;
 
 /// `log::warn!` / `log::debug!` when the `log` feature is on, and
 /// nothing at all when it is off.
