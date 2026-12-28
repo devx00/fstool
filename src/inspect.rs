@@ -196,6 +196,9 @@ pub enum FsKind {
     /// UFS1 / UFS2 (BSD FFS and its Solaris relatives), read-only.
     #[cfg(feature = "ufs")]
     Ufs,
+    /// OpenZFS pool, read-only.
+    #[cfg(feature = "zfs")]
+    Zfs,
 }
 
 /// The error for a format whose on-disk signature was recognised (or whose
@@ -264,6 +267,8 @@ static READERS: &[ReaderSpec] = &[
     reader!(Wim, "wim", true, wim::Wim),
     #[cfg(feature = "reiserfs")]
     reader!(Reiserfs, "reiserfs", true, reiserfs::Reiserfs),
+    #[cfg(feature = "zfs")]
+    reader!(Zfs, "zfs", true, zfs::Zfs),
     // Its superblock may sit at byte 0, overlapping other superblocks'
     // areas, so it yields to every format with a firmer signature.
     #[cfg(feature = "ufs")]

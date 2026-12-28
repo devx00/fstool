@@ -1,0 +1,50 @@
+kldload zfs
+mkdir -p /tmp/m
+zpool create -o cachefile=none -O atime=off -O redundant_metadata=none -O mountpoint=/tmp/m/be -o ashift=9 bepool vtbd0
+cd /tmp/m/be
+echo "hello big endian" > hello.txt
+mkdir -p dir/sub; echo deep > dir/sub/deep.txt
+jot -w "be line %06d" 1500 0 > text.txt
+jot -b A -s "" 2000 | tr -d '\n' > emb.txt
+ln -s hello.txt link
+ln -s $(jot -b long/ -s "" 60) longlink
+ln hello.txt hard.txt
+mknod chr c 5 1
+mkfifo fifo
+echo own > own.txt; chown 1000:2000 own.txt; chmod 640 own.txt
+touch -t 200109090146.40 hello.txt
+truncate -s 5m holes.bin; printf START | dd of=holes.bin conv=notrunc 2>/dev/null; printf MIDDLE | dd of=holes.bin bs=1m seek=1 conv=notrunc 2>/dev/null; printf END | dd of=holes.bin bs=1 seek=5242877 conv=notrunc 2>/dev/null
+setextattr user battr "be value" hello.txt
+mkdir bigdir; echo target > bigdir/target; i=0; while [ $i -lt 300 ]; do ln bigdir/target bigdir/entry-$(printf %05d $i)-nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn; i=$((i+1)); done
+mkdir middir; i=1; while [ $i -le 40 ]; do ln bigdir/target middir/f$i; i=$((i+1)); done
+for c in lzjb gzip-6 zle lz4 zstd off; do d=c_$(echo $c | tr -d -); zfs create -o compression=$c bepool/$d; jot -w "$d line %06d" 1000 0 > $d/data.txt; done
+for k in fletcher2 fletcher4 sha256 sha512 skein edonr blake3; do zfs create -o checksum=$k bepool/k_$k; jot -w "k_$k line %06d" 300 0 > k_$k/data.txt; mkdir k_$k/d; echo $k > k_$k/d/name.txt; done
+zfs create -o recordsize=512 -o compression=off bepool/rs512
+jot -w "rs512 line %06d" 1000 0 > rs512/deep.bin; printf DEEP | dd of=rs512/deep.bin bs=1 seek=700000000 conv=notrunc 2>/dev/null
+zfs create -o xattr=sa bepool/xsa
+echo x > xsa/f; setextattr user small v xsa/f; setextattr user big $(jot -b B -s "" 300) xsa/f; ln -s $(jot -b spill/ -s "" 40) xsa/longlink
+zfs create -o xattr=sa -o dnodesize=2k bepool/bigdn
+echo y > bigdn/f; for i in 1 2 3 4 5; do setextattr user k$i $(jot -b $i -s "" 200) bigdn/f; done
+zfs create bepool/snap
+echo "version one" > snap/a.txt; echo "only in s1" > snap/b.txt; zfs snapshot bepool/snap@s1
+echo "version two" > snap/a.txt; rm snap/b.txt; zfs clone bepool/snap@s1 bepool/clone; echo "clone only" > clone/clone.txt
+zfs create -V 1m -o volblocksize=4096 bepool/vol
+sleep 2; jot -w "vol line %06d" 2000 0 | dd of=/dev/zvol/bepool/vol bs=4096 conv=sync 2>/dev/null
+jot -b k -s "" 32 | tr -d '\n' > /tmp/raw.key; echo "correct horse battery" > /tmp/pass.key
+zfs create -o encryption=aes-256-gcm -o keyformat=raw -o keylocation=file:///tmp/raw.key -o xattr=sa bepool/enc_raw
+echo "secret of enc_raw" > enc_raw/secret.txt; mkdir enc_raw/dir; jot -w "enc line %06d" 400 0 > enc_raw/dir/inner.txt; ln -s secret.txt enc_raw/lnk; ln -s $(jot -b enc/ -s "" 50) enc_raw/longlnk; setextattr user enc hidden enc_raw/secret.txt
+zfs create -o encryption=aes-128-ccm -o keyformat=passphrase -o pbkdf2iters=100000 -o keylocation=file:///tmp/pass.key bepool/enc_pass
+echo "secret of enc_pass" > enc_pass/secret.txt; mkdir enc_pass/dir; jot -w "enc line %06d" 400 0 > enc_pass/dir/inner.txt; ln -s $(jot -b enc/ -s "" 50) enc_pass/longlnk
+zfs create -o compression=off bepool/gang
+sysctl vfs.zfs.metaslab.force_ganging=16384 vfs.zfs.metaslab.force_ganging_pct=100
+jot -w "gang line %06d" 6000 0 > gang/gang.txt; zpool sync bepool
+sysctl vfs.zfs.metaslab.force_ganging=16777217 vfs.zfs.metaslab.force_ganging_pct=3
+zfs list -t all -o name,type,guid -Hp -r bepool
+ls -lan /tmp/m/be
+lsextattr user hello.txt xsa/f
+zpool get -H -o value version bepool; zfs --version
+cd /; zpool sync bepool; zpool export bepool
+zpool create -o cachefile=none -O atime=off -O mountpoint=/tmp/m/rz -O compression=off -o ashift=9 berz raidz1 vtbd1 vtbd2 vtbd3
+jot -w "rz line %06d" 3000 0 > /tmp/m/rz/text.txt; echo "small rz" > /tmp/m/rz/small.txt; mkdir /tmp/m/rz/d; ln -s text.txt /tmp/m/rz/lnk
+zpool sync berz; zpool export berz
+zpool list

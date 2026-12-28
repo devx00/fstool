@@ -71,6 +71,7 @@ compile_error!(
         feature = "reiserfs",
         feature = "qnx-ifs",
         feature = "ufs",
+        feature = "zfs",
         feature = "affs",
         feature = "apfs",
         feature = "archive",

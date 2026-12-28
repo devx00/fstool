@@ -172,6 +172,7 @@ filesystems = [
     "reiserfs",
     "qnx-ifs",
     "ufs",
+    "zfs",
     "affs",
     "apfs",
     "archive",
@@ -303,7 +304,7 @@ xml = ["std"]
 # Read-only image readers. Each stands alone; codecs and ciphers a format
 # needs are listed on its own line.
 ufs = ["std"]
-zfs = ["std"]
+zfs = ["std", "lz4", "dep:purecrypto"]
 minix = ["std"]
 reiserfs = ["std"]
 jfs = ["std"]
