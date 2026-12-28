@@ -42,15 +42,25 @@ pub mod zip;
 // feature-gated decoder crates.
 pub mod arc;
 pub mod cab;
+#[cfg(feature = "deb")]
+pub mod deb;
 pub mod lha;
 pub mod lzx;
 pub mod rar;
+#[cfg(feature = "rpm")]
+pub mod rpm;
+#[cfg(any(feature = "deb", feature = "rpm", feature = "xar"))]
+mod rpm_deb_xar_stream;
+#[cfg(any(feature = "rpm", feature = "xar"))]
+mod rpm_xar_digest;
 pub mod sevenz;
 #[cfg(feature = "sevenz-aes")]
 pub mod sevenz_aes;
 #[cfg(feature = "sevenz-write")]
 pub mod sevenz_write;
 pub mod sit;
+#[cfg(feature = "xar")]
+pub mod xar;
 
 use std::collections::HashMap;
 use std::io::Read;
