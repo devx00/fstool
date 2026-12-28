@@ -65,6 +65,7 @@ compile_error!(
         feature = "btrfs",
         feature = "erofs",
         feature = "romfs",
+        feature = "wim",
         feature = "affs",
         feature = "apfs",
         feature = "archive",

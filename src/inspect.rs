@@ -178,6 +178,9 @@ pub enum FsKind {
     /// Linux romfs, read-only.
     #[cfg(feature = "romfs")]
     Romfs,
+    /// Windows Imaging (WIM / ESD), read-only.
+    #[cfg(feature = "wim")]
+    Wim,
 }
 
 /// The error for a format whose on-disk signature was recognised (or whose
@@ -242,6 +245,8 @@ macro_rules! reader {
 static READERS: &[ReaderSpec] = &[
     #[cfg(feature = "romfs")]
     reader!(Romfs, "romfs", true, romfs::Romfs),
+    #[cfg(feature = "wim")]
+    reader!(Wim, "wim", true, wim::Wim),
 ];
 
 fn probe_readers(dev: &mut dyn BlockDevice, early: bool) -> Result<Option<FsKind>> {
