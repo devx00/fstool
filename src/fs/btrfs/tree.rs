@@ -1,277 +1,374 @@
-//! Btrfs logical chunk mapping and bounded key-range walks.
+//! Checksummed Btrfs tree blocks and bounded key-range walks.
 
+use super::csum::Checksum;
+use super::volume::{Chunk, DATA, METADATA, SYSTEM, Volume};
 use super::{invalid, le16, le32, le64, unsupported};
 use crate::Result;
 use crate::block::BlockDevice;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 const HEADER: usize = 101;
 const ITEM: usize = 25;
 const KEY_PTR: usize = 33;
 const CHUNK_ITEM: u8 = 228;
 const SYSTEM_ARRAY: usize = 811;
-const DATA: u64 = 1;
-const SYSTEM: u64 = 2;
-const METADATA: u64 = 4;
-const DUP: u64 = 32;
+/// Verified tree blocks kept resident, in bytes.
+const CACHE_BYTES: usize = 4 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Key(pub u64, pub u8, pub u64);
 
 impl Key {
-    pub fn decode(b: &[u8]) -> Self {
-        Self(le64(b, 0), b[8], le64(b, 9))
+    /// Decode a 17-byte disk key; `None` if `b` is shorter.
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        let b = b.first_chunk::<17>()?;
+        Some(Self(le64(b, 0), b[8], le64(b, 9)))
     }
 }
 
+/// The root block of one tree.
 #[derive(Clone, Copy)]
 pub(super) struct Root {
-    pub owner: u64,
     pub addr: u64,
     pub level: u8,
     pub generation: u64,
 }
 
-struct Chunk {
-    len: u64,
-    physical: u64,
-    kind: u64,
+/// What a block must look like to be accepted at its place in a tree.
+struct Expect {
+    root: Root,
+    /// The key the parent points at; equals the block's first key.
+    first: Option<Key>,
+    /// Exclusive upper bound inherited from the ancestors.
+    below: Option<Key>,
 }
 
 pub(super) struct Trees {
     pub sector: u32,
     pub node: u32,
-    total: u64,
-    device: u64,
+    pub volume: Volume,
+    csum: Checksum,
+    /// The fsid tree block headers carry (the metadata UUID).
     fsid: [u8; 16],
-    chunks: BTreeMap<u64, Chunk>,
+    cache: Mutex<HashMap<u64, Arc<Vec<u8>>>>,
 }
 
 impl Trees {
-    pub fn open(dev: &mut dyn BlockDevice, sb: &[u8; 4096]) -> Result<Self> {
+    /// Build the bootstrap chunk map from the superblock's system chunk
+    /// array. [`Trees::load_chunks`] completes it once every member
+    /// device has been added.
+    pub fn new(sb: &[u8; 4096], csum: Checksum, fsid: [u8; 16], devid: u64) -> Result<Self> {
         let mut trees = Self {
             sector: le32(sb, 144),
             node: le32(sb, 148),
-            total: le64(sb, 112),
-            device: le64(sb, 201),
-            fsid: sb[32..48].try_into().unwrap(),
-            chunks: BTreeMap::new(),
+            volume: Volume::new(devid),
+            csum,
+            fsid,
+            cache: Mutex::new(HashMap::new()),
         };
         if !trees.sector.is_power_of_two()
             || !trees.node.is_power_of_two()
-            || trees.sector < 4096
-            || trees.node < trees.sector
-            || trees.node > 65536
-            || trees.total > dev.total_size()
-            || trees.total < 65536 + 4096
+            || !(512..=65536).contains(&trees.sector)
+            || !(trees.sector.max(4096)..=65536).contains(&trees.node)
         {
-            return Err(invalid("invalid sector, node or device size"));
+            return Err(invalid("invalid sector or node size"));
         }
-        // The superblock's system chunks are sufficient to read the
-        // chunk tree. Replace this map with its complete mappings.
         let n = le32(sb, 160) as usize;
         if n == 0 || n > 2048 {
             return Err(invalid("invalid system chunk array size"));
         }
         let mut bytes = &sb[SYSTEM_ARRAY..SYSTEM_ARRAY + n];
         while !bytes.is_empty() {
-            if bytes.len() < 17 + 48 {
-                return Err(invalid("truncated system chunk"));
+            let truncated = || invalid("truncated system chunk");
+            let key = Key::decode(bytes).ok_or_else(truncated)?;
+            let body = bytes.get(17..).ok_or_else(truncated)?;
+            if body.len() < 48 {
+                return Err(truncated());
             }
-            let key = Key::decode(bytes);
-            let len = 48 + usize::from(le16(bytes, 17 + 44)) * 32;
-            if key.0 != 256 || key.1 != CHUNK_ITEM || bytes.len() < 17 + len {
+            let len = 48 + usize::from(le16(body, 44)) * 32;
+            if key.0 != 256 || key.1 != CHUNK_ITEM {
                 return Err(invalid("invalid system chunk"));
             }
-            let chunk = trees.chunk(&bytes[17..17 + len])?;
-            if chunk.kind & SYSTEM == 0 {
+            let chunk = Chunk::decode(body.get(..len).ok_or_else(truncated)?)?;
+            if chunk.kind() & SYSTEM == 0 {
                 return Err(invalid("non-system chunk in bootstrap map"));
             }
-            insert(&mut trees.chunks, key.2, chunk)?;
-            bytes = &bytes[17 + len..];
+            trees.volume.insert(key.2, chunk)?;
+            bytes = &body[len..];
         }
-        let root = Root {
-            owner: 3,
-            addr: le64(sb, 88),
-            level: sb[199],
-            generation: le64(sb, 164),
-        };
-        let mut chunks = BTreeMap::new();
-        trees.items(dev, root, 256, CHUNK_ITEM, |off, item| {
-            if chunks.len() >= 1 << 20 {
-                return Err(unsupported("more than a million chunks"));
-            }
-            insert(&mut chunks, off, trees.chunk(item)?)
-        })?;
-        trees.chunks = chunks;
         Ok(trees)
     }
 
-    fn chunk(&self, b: &[u8]) -> Result<Chunk> {
-        if b.len() < 48 {
-            return Err(invalid("short chunk item"));
-        }
-        let kind = le64(b, 24);
-        let len = le64(b, 0);
-        let n = usize::from(le16(b, 44));
-        if kind & !(DATA | SYSTEM | METADATA | DUP) != 0 {
-            return Err(unsupported("striped or RAID chunk profile"));
-        }
-        if kind & 7 == 0
-            || len == 0
-            || n != if kind & DUP == 0 { 1 } else { 2 }
-            || b.len() != 48 + n * 32
-        {
-            return Err(invalid("invalid chunk length or stripe count"));
-        }
-        for stripe in b[48..].as_chunks::<32>().0 {
-            let physical = le64(stripe, 8);
-            if le64(stripe, 0) != self.device
-                || physical > self.total
-                || len > self.total - physical
-            {
-                return Err(invalid("stripe outside this device"));
-            }
-        }
-        Ok(Chunk {
-            len,
-            kind,
-            physical: le64(b, 56),
-        })
-    }
-
-    fn map(&self, addr: u64, len: u64, role: u64) -> Result<u64> {
-        let (&start, chunk) = self
-            .chunks
-            .range(..=addr)
-            .next_back()
-            .ok_or_else(|| invalid("unmapped logical address"))?;
-        let within = addr - start;
-        if chunk.kind & role == 0 || within >= chunk.len || len > chunk.len - within {
-            return Err(invalid("extent outside matching logical chunk"));
-        }
-        Ok(chunk.physical + within)
-    }
-
-    pub fn data(&self, addr: u64, len: u64) -> Result<u64> {
-        self.map(addr, len, DATA)
-    }
-
-    pub fn item(&self, dev: &mut dyn BlockDevice, root: Root, key: Key) -> Result<Vec<u8>> {
-        let mut found = None;
-        self.walk(dev, root, (key, key), &mut BTreeSet::new(), &mut |_, b| {
-            found = Some(b.to_vec());
-            Ok(())
-        })?;
-        found.ok_or_else(|| invalid("missing tree item"))
-    }
-
-    pub fn items(
-        &self,
-        dev: &mut dyn BlockDevice,
-        root: Root,
-        id: u64,
-        kind: u8,
-        mut visit: impl FnMut(u64, &[u8]) -> Result<()>,
-    ) -> Result<()> {
+    /// Replace the bootstrap map with every mapping in the chunk tree.
+    pub fn load_chunks(&mut self, dev: &mut dyn BlockDevice, root: Root) -> Result<()> {
+        let mut chunks = Vec::new();
         self.walk(
             dev,
             root,
-            (Key(id, kind, 0), Key(id, kind, u64::MAX)),
-            &mut BTreeSet::new(),
-            &mut visit,
-        )
+            Key(256, CHUNK_ITEM, 0),
+            Key(256, CHUNK_ITEM, u64::MAX),
+            &mut |key, item| {
+                if chunks.len() >= 1 << 20 {
+                    return Err(unsupported("more than a million chunks"));
+                }
+                chunks.push((key.2, Chunk::decode(item)?));
+                Ok(true)
+            },
+        )?;
+        self.volume.replace_chunks(chunks)
     }
 
-    fn walk(
+    /// Read file data at a logical address.
+    pub fn read_data(&self, dev: &mut dyn BlockDevice, addr: u64, buf: &mut [u8]) -> Result<()> {
+        self.volume.read(dev, addr, buf, DATA, 0)
+    }
+
+    /// Fetch a tree block, trying every copy until one passes its
+    /// checksum and header checks.
+    fn block(&self, dev: &mut dyn BlockDevice, expect: &Expect) -> Result<Arc<Vec<u8>>> {
+        let root = expect.root;
+        if root.level > 7 || !root.addr.is_multiple_of(u64::from(self.sector)) {
+            return Err(invalid("invalid tree level or block alignment"));
+        }
+        let cached = self
+            .cache
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&root.addr).cloned());
+        let buf = match cached {
+            Some(buf) => buf,
+            None => {
+                let mut buf = vec![0; self.node as usize];
+                let mut found = false;
+                let mut error = invalid("tree block checksum, fsid or address mismatch");
+                for attempt in 0..self.volume.copies(root.addr) {
+                    match self
+                        .volume
+                        .read(dev, root.addr, &mut buf, SYSTEM | METADATA, attempt)
+                    {
+                        Ok(()) => {
+                            if self.csum.verify(&buf)
+                                && buf[32..48] == self.fsid
+                                && le64(&buf, 48) == root.addr
+                            {
+                                found = true;
+                                break;
+                            }
+                        }
+                        Err(e) => error = e,
+                    }
+                }
+                if !found {
+                    return Err(error);
+                }
+                let buf = Arc::new(buf);
+                if let Ok(mut cache) = self.cache.lock() {
+                    if cache.len() >= CACHE_BYTES / self.node as usize {
+                        cache.clear();
+                    }
+                    cache.insert(root.addr, Arc::clone(&buf));
+                }
+                buf
+            }
+        };
+        if le64(&buf, 80) != root.generation || buf[100] != root.level {
+            return Err(invalid("tree block generation or level mismatch"));
+        }
+        Ok(buf)
+    }
+
+    /// The payload of the item stored under exactly `key`.
+    pub fn item(&self, dev: &mut dyn BlockDevice, root: Root, key: Key) -> Result<Option<Vec<u8>>> {
+        let mut found = None;
+        self.walk(dev, root, key, key, &mut |_, b| {
+            found = Some(b.to_vec());
+            Ok(false)
+        })?;
+        Ok(found)
+    }
+
+    /// The last item whose key is in `lo..=hi`.
+    pub fn last(
         &self,
         dev: &mut dyn BlockDevice,
         root: Root,
-        range: (Key, Key),
-        seen: &mut BTreeSet<u64>,
-        visit: &mut impl FnMut(u64, &[u8]) -> Result<()>,
+        lo: Key,
+        hi: Key,
+    ) -> Result<Option<(Key, Vec<u8>)>> {
+        let mut expect = Expect {
+            root,
+            first: None,
+            below: None,
+        };
+        loop {
+            let buf = self.block(dev, &expect)?;
+            let node = Node::parse(&buf, &expect)?;
+            // The last entry at or below `hi`; keys ascend.
+            let mut found = None;
+            for i in 0..node.count {
+                if node.key(i)? > hi {
+                    break;
+                }
+                found = Some(i);
+            }
+            let Some(i) = found else {
+                return Ok(None);
+            };
+            if node.leaf {
+                let key = node.key(i)?;
+                return Ok((key >= lo).then(|| (key, node.payload(i).to_vec())));
+            }
+            expect = node.child(i)?;
+        }
+    }
+
+    /// Visit every item with a key in `lo..=hi` in ascending order
+    /// until `visit` returns `false`.
+    pub fn walk(
+        &self,
+        dev: &mut dyn BlockDevice,
+        root: Root,
+        lo: Key,
+        hi: Key,
+        visit: &mut dyn FnMut(Key, &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        if root.level > 7
-            || !root.addr.is_multiple_of(u64::from(self.sector))
-            || !seen.insert(root.addr)
+        let expect = Expect {
+            root,
+            first: None,
+            below: None,
+        };
+        self.descend(dev, &expect, lo, hi, visit).map(|_| ())
+    }
+
+    // Recursion depth is bounded by the level, at most 7. The first-key
+    // and upper-bound checks give sibling subtrees disjoint key ranges,
+    // so no block is visited twice and a walk ends.
+    fn descend(
+        &self,
+        dev: &mut dyn BlockDevice,
+        expect: &Expect,
+        lo: Key,
+        hi: Key,
+        visit: &mut dyn FnMut(Key, &[u8]) -> Result<bool>,
+    ) -> Result<bool> {
+        let buf = self.block(dev, expect)?;
+        let node = Node::parse(&buf, expect)?;
+        for i in 0..node.count {
+            let key = node.key(i)?;
+            if key > hi {
+                break;
+            }
+            if node.leaf {
+                if key >= lo && !visit(key, node.payload(i))? {
+                    return Ok(false);
+                }
+            } else if (i + 1 == node.count || node.key(i + 1)? > lo)
+                && !self.descend(dev, &node.child(i)?, lo, hi, visit)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// A tree block whose entry table has been validated.
+struct Node<'a> {
+    buf: &'a [u8],
+    leaf: bool,
+    count: usize,
+    level: u8,
+    below: Option<Key>,
+    /// Payload byte range of each leaf item.
+    payloads: Vec<(usize, usize)>,
+}
+
+impl<'a> Node<'a> {
+    fn parse(buf: &'a [u8], expect: &Expect) -> Result<Self> {
+        let level = expect.root.level;
+        let leaf = level == 0;
+        let width = if leaf { ITEM } else { KEY_PTR };
+        let count = le32(buf, 96) as usize;
+        // Only a tree's root leaf may be empty.
+        if count > (buf.len() - HEADER) / width || (count == 0 && (!leaf || expect.first.is_some()))
         {
-            return Err(invalid("invalid tree level, alignment or repeated block"));
-        }
-        if seen.len() > 65536 {
-            return Err(unsupported("more than 65536 tree blocks in one lookup"));
-        }
-        let role = if root.owner == 3 { SYSTEM } else { METADATA };
-        let physical = self.map(root.addr, u64::from(self.node), role)?;
-        let mut buf = vec![0; self.node as usize];
-        dev.read_at(physical, &mut buf)?;
-        if crate::crc::crc32c(&buf[32..]) != le32(&buf, 0)
-            || buf[32..48] != self.fsid
-            || le64(&buf, 48) != root.addr
-            || le64(&buf, 80) != root.generation
-            || le64(&buf, 88) != root.owner
-            || buf[100] != root.level
-        {
-            return Err(invalid(
-                "tree block checksum, owner, generation or address mismatch",
-            ));
-        }
-        let width = if root.level == 0 { ITEM } else { KEY_PTR };
-        let count = le32(&buf, 96) as usize;
-        if count == 0 || count > (buf.len() - HEADER) / width {
             return Err(invalid("invalid tree item count"));
         }
         let table_end = HEADER + count * width;
+        let mut node = Self {
+            buf,
+            leaf,
+            count,
+            level,
+            below: expect.below,
+            payloads: Vec::with_capacity(if leaf { count } else { 0 }),
+        };
         let mut previous = None;
         let mut data_end = buf.len();
         for i in 0..count {
-            let off = HEADER + i * width;
-            let item = &buf[off..off + width];
-            let key = Key::decode(item);
-            if previous.is_some_and(|last| last >= key) {
-                return Err(invalid("unordered tree keys"));
+            let key = node.key(i)?;
+            if previous.is_some_and(|last| last >= key)
+                || (i == 0 && expect.first.is_some_and(|first| first != key))
+                || expect.below.is_some_and(|below| key >= below)
+            {
+                return Err(invalid("unordered or misplaced tree keys"));
             }
             previous = Some(key);
-            if root.level == 0 {
+            if leaf {
                 // Offsets in leaf items are relative to the end of the
                 // header. Payloads are packed in decreasing offset order.
+                let item = HEADER + i * ITEM;
                 let start = HEADER
-                    .checked_add(le32(item, 17) as usize)
+                    .checked_add(le32(buf, item + 17) as usize)
                     .ok_or_else(|| invalid("leaf offset overflow"))?;
-                let len = le32(item, 21) as usize;
+                let len = le32(buf, item + 21) as usize;
                 if start < table_end || start > data_end || len > data_end - start {
                     return Err(invalid("overlapping or out-of-range leaf data"));
                 }
                 data_end = start;
-                if key >= range.0 && key <= range.1 {
-                    visit(key.2, &buf[start..start + len])?;
-                }
-            } else if key <= range.1
-                && (i + 1 == count || Key::decode(&buf[off + width..]) > range.0)
-            {
-                let child = Root {
-                    owner: root.owner,
-                    addr: le64(item, 17),
-                    level: root.level - 1,
-                    generation: le64(item, 25),
-                };
-                self.walk(dev, child, range, seen, visit)?;
+                node.payloads.push((start, start + len));
             }
         }
-        Ok(())
+        Ok(node)
     }
-}
 
-fn insert(map: &mut BTreeMap<u64, Chunk>, start: u64, chunk: Chunk) -> Result<()> {
-    let end = start
-        .checked_add(chunk.len)
-        .ok_or_else(|| invalid("chunk address overflow"))?;
-    if map
-        .range(..end)
-        .next_back()
-        .is_some_and(|(&s, c)| s + c.len > start)
-    {
-        return Err(invalid("overlapping logical chunks"));
+    fn entry(&self, i: usize) -> usize {
+        HEADER + i * if self.leaf { ITEM } else { KEY_PTR }
     }
-    map.insert(start, chunk);
-    Ok(())
+
+    fn key(&self, i: usize) -> Result<Key> {
+        self.buf
+            .get(self.entry(i)..)
+            .and_then(Key::decode)
+            .ok_or_else(|| invalid("tree entry out of range"))
+    }
+
+    fn payload(&self, i: usize) -> &'a [u8] {
+        self.payloads
+            .get(i)
+            .and_then(|&(start, end)| self.buf.get(start..end))
+            .unwrap_or_default()
+    }
+
+    fn child(&self, i: usize) -> Result<Expect> {
+        let at = self.entry(i);
+        let ptr = self
+            .buf
+            .get(at..at + KEY_PTR)
+            .ok_or_else(|| invalid("tree entry out of range"))?;
+        Ok(Expect {
+            root: Root {
+                addr: le64(ptr, 17),
+                level: self.level.saturating_sub(1),
+                generation: le64(ptr, 25),
+            },
+            first: Some(self.key(i)?),
+            below: if i + 1 < self.count {
+                Some(self.key(i + 1)?)
+            } else {
+                self.below
+            },
+        })
+    }
 }

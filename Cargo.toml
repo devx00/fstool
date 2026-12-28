@@ -230,7 +230,7 @@ exfat = ["fat"]
 # faster through exactly the same API.
 littlefs = []
 # Read-only Linux filesystems.
-btrfs = ["std"]
+btrfs = ["std", "dep:purecrypto"]
 erofs = ["std"]
 # ext2 / ext3 / ext4.
 ext = ["std"]
