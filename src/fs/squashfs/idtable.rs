@@ -17,6 +17,7 @@
 use crate::Result;
 use crate::block::BlockDevice;
 use crate::fs::squashfs::Compression;
+use crate::fs::squashfs::codec::Codec;
 use crate::fs::squashfs::metablock::read_metablock;
 
 /// Cached id lookup table. Reads happen on demand; once we've loaded a
@@ -42,7 +43,7 @@ impl IdTable {
         dev: &mut dyn BlockDevice,
         table_start: u64,
         id_count: u16,
-        compression: Compression,
+        codec: &Codec,
     ) -> Result<()> {
         if self.loaded {
             return Ok(());
@@ -61,7 +62,7 @@ impl IdTable {
         for i in 0..metablock_count {
             let off = i * 8;
             let mb_disk = u64::from_le_bytes(locs[off..off + 8].try_into().unwrap());
-            let mb = read_metablock(dev, mb_disk, compression)?;
+            let mb = read_metablock(dev, mb_disk, codec)?;
             let want = remaining.min(8192);
             if mb.data.len() < want {
                 return Err(crate::Error::InvalidImage(format!(
@@ -144,7 +145,7 @@ mod tests {
             &mut dev,
             base + loc_off,
             values.len() as u16,
-            Compression::Unknown(0),
+            &Compression::Unknown(0).into(),
         )
         .unwrap();
         assert_eq!(t.resolve(0), 0);

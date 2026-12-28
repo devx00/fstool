@@ -2,11 +2,20 @@
 //!
 //! ## Status
 //!
-//! Read-only support for **uncompressed** SquashFS v4 images:
+//! Read support for every SquashFS on-disk version:
 //!
-//! - Listing any directory by absolute path.
-//! - Streaming any regular file by absolute path.
-//! - Reading symlink targets.
+//! - **4.0** (little-endian): every compressor (gzip, LZMA, LZO, XZ with
+//!   BCJ filters, LZ4, zstd), fragments, sparse files, hard-link counts,
+//!   device numbers, xattrs, the id table, the export table and the
+//!   compressor-options block.
+//! - **1.x, 2.0, 2.1, 3.0, 3.1** in both byte orders (see the `legacy`
+//!   module for what differs), zlib or any of the vendor LZMA framings
+//!   (see the `lzma` module), under the stock magics `hsqs` / `sqsh` and
+//!   the LZMA fork magics `shsq` / `qshs` / `sqlz` / `hsqt` / `tqsh`.
+//!
+//! Listing, stat, file reads (streaming and seekable), symlinks and
+//! xattrs work the same way for all of them. Names and symlink targets
+//! that are not UTF-8 are returned lossily. Writing produces 4.0 only.
 //!
 //! ## Serving an image
 //!
@@ -22,21 +31,17 @@
 //! [`SquashfsFileReadHandle`] can own its device and so be kept open
 //! across requests.
 //!
-//! Compressed metablocks, data blocks, and fragment blocks return
-//! [`crate::Error::Unsupported`] with the algorithm name. The integrator
-//! gates real decompressors (gzip / xz / lz4 / zstd / lzo / lzma) behind
-//! optional Cargo features so this module stays dependency-free.
+//! Decompressors are optional Cargo features (`gzip`, `xz`, `lzma`,
+//! `lz4`, `zstd`, `lzo`); a block needing a disabled one returns
+//! [`crate::Error::Unsupported`] naming the feature.
 //!
 //! ## Reference
 //!
 //! - <https://docs.kernel.org/filesystems/squashfs.html> — kernel docs.
 //! - <https://dr-emann.github.io/squashfs/squashfs.html> — community
 //!   binary-format reference (cross-checked field offsets only).
-//!
-//! ## Versioning
-//!
-//! Only major version 4 is accepted. Earlier images open with an
-//! [`crate::Error::Unsupported`] error naming the version.
+//! - `squashfs_fs.h` of squashfs-tools 1.3r3, 2.0r2, 2.2-r2, 3.0, 3.4 —
+//!   layouts before 4.0.
 
 use std::io::Read;
 use std::sync::{Arc, OnceLock};
@@ -47,11 +52,14 @@ use crate::fs::DeviceKind;
 use crate::fs::DirEntry;
 use crate::fs::FileSource;
 
+mod codec;
 mod directory;
 mod file;
 mod fragment;
 mod idtable;
 mod inode;
+mod legacy;
+mod lzma;
 mod metablock;
 #[cfg(test)]
 mod tests_by_ref;
@@ -91,8 +99,10 @@ impl Compression {
     }
 }
 
-/// Decoded SquashFS superblock. The on-disk layout is 96 bytes total; we
-/// surface everything later layers need to walk the metadata tables.
+/// Decoded SquashFS superblock. The 4.0 layout is 96 bytes; versions 1–3
+/// (51, 63 and 119 bytes) are mapped onto the same fields: `id_count` /
+/// `id_table_start` describe their uid table, tables they lack are
+/// `u64::MAX`, and `compression` is what their blocks turned out to use.
 #[derive(Debug, Clone)]
 pub struct Superblock {
     pub magic: u32,
@@ -120,17 +130,21 @@ pub struct Superblock {
     pub directory_table_start: u64,
     pub fragment_table_start: u64,
     pub export_table_start: u64,
+    /// The image is big-endian (versions 1–3 only).
+    pub big_endian: bool,
 }
 
 impl Superblock {
     pub fn decode(buf: &[u8]) -> Option<Self> {
+        match legacy::sniff(buf)? {
+            (false, 4) => {}
+            (true, 4) => return None,
+            _ => return legacy::parse_superblock(buf).map(|(sb, _)| sb),
+        }
         if buf.len() < 96 {
             return None;
         }
         let magic = u32::from_le_bytes(buf[0..4].try_into().ok()?);
-        if magic != SQUASHFS_MAGIC {
-            return None;
-        }
         let inode_count = u32::from_le_bytes(buf[4..8].try_into().ok()?);
         let mkfs_time = u32::from_le_bytes(buf[8..12].try_into().ok()?);
         let block_size = u32::from_le_bytes(buf[12..16].try_into().ok()?);
@@ -169,18 +183,67 @@ impl Superblock {
             directory_table_start,
             fragment_table_start,
             export_table_start,
+            big_endian: false,
         })
     }
 }
 
-/// Quick detection — reads only the first four bytes.
+/// Superblock flag: a compressor-options block follows the superblock.
+const FLAG_COMPRESSOR_OPTIONS: u16 = 0x0400;
+
+/// Most entries one directory listing may hold, whatever its inode claims.
+const MAX_DIR_ENTRIES: u64 = 1 << 22;
+
+/// Compressor options of a 4.0 image, as stored after its superblock when
+/// the image was built with non-default ones. See
+/// [`Squashfs::compressor_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CompressorOptions {
+    Gzip {
+        /// zlib level, 1–9.
+        level: u32,
+        /// log2 of the deflate window, 8–15.
+        window_size: u16,
+        /// Bit mask of the strategies tried per block (default, filtered,
+        /// huffman-only, RLE, fixed).
+        strategies: u16,
+    },
+    Xz {
+        dictionary_size: u32,
+        /// Bit mask of BCJ filters tried per block: x86, powerpc, ia64,
+        /// arm, armthumb, sparc (bits 0–5).
+        filters: u32,
+    },
+    Lzo {
+        /// 0 lzo1x_1, 1 lzo1x_1_11, 2 lzo1x_1_12, 3 lzo1x_1_15, 4 lzo1x_999.
+        algorithm: u32,
+        level: u32,
+    },
+    Lz4 {
+        /// Stream format version (1 = legacy block format).
+        version: u32,
+        /// Built with `-Xhc`.
+        high_compression: bool,
+    },
+    Zstd {
+        level: u32,
+    },
+}
+
+/// Quick detection: the little-endian magic `hsqs` at offset 0, or the
+/// big-endian magic or one of the LZMA fork magics there together with a
+/// version field (offset 28) of 1–4 in either byte order.
 pub fn probe(dev: &mut dyn BlockDevice) -> Result<bool> {
-    if dev.total_size() < 4 {
+    let total = dev.total_size();
+    if total < 4 {
         return Ok(false);
     }
-    let mut head = [0u8; 4];
-    dev.read_at(0, &mut head)?;
-    Ok(u32::from_le_bytes(head) == SQUASHFS_MAGIC)
+    let mut head = [0u8; 30];
+    let n = total.min(30) as usize;
+    dev.read_at(0, &mut head[..n])?;
+    let head = &head[..n];
+    Ok(head.starts_with(b"hsqs") || legacy::sniff(head).is_some())
 }
 
 /// Format-time options for [`Squashfs::format`].
@@ -251,6 +314,12 @@ pub struct InodeMeta {
     pub mtime: u32,
     pub file_size: u64,
     pub xattr_index: u32,
+    /// Hard-link count. Versions 1 and 2 store none: 1, or 2 for
+    /// directories.
+    pub nlink: u32,
+    /// Device number of a block/char device in the Linux `dev_t`
+    /// encoding (`major << 8 | minor` for minors below 256); 0 otherwise.
+    pub rdev: u32,
 }
 
 /// Reference to an inode in a SquashFS image: the location of its
@@ -340,6 +409,11 @@ impl From<SquashfsDirEntry> for DirEntry {
 /// file on the image).
 pub struct Squashfs {
     sb: Superblock,
+    /// How blocks are framed and decompressed; shared with every reader.
+    codec: codec::Codec,
+    /// Set for versions 1–3.
+    legacy: Option<legacy::LegacyInfo>,
+    legacy_ids: OnceLock<legacy::LegacyIds>,
     id_table: OnceLock<idtable::IdTable>,
     xattr_reader: OnceLock<xattr::XattrReader>,
     meta_cache: Arc<metablock::MetaCache>,
@@ -369,33 +443,57 @@ impl std::fmt::Debug for Squashfs {
 }
 
 impl Squashfs {
-    /// Open an existing SquashFS image. Validates magic + version; the
-    /// metadata tables are not touched until a `list_path` /
-    /// `open_file_reader` / `read_symlink` call walks them.
+    /// Open an existing SquashFS image of any version. Validates the
+    /// superblock; for versions 1–3, whose compressor is not recorded,
+    /// the root inode is read once to find out what the image uses.
+    /// Other tables are not touched until a read walks them.
     pub fn open(dev: &mut dyn BlockDevice) -> Result<Self> {
-        if dev.total_size() < 96 {
+        let total = dev.total_size();
+        if total < 51 {
             return Err(crate::Error::InvalidImage(
                 "squashfs: device too small to hold a superblock".into(),
             ));
         }
-        let mut buf = [0u8; 96];
-        dev.read_at(0, &mut buf)?;
-        let sb = Superblock::decode(&buf).ok_or_else(|| {
-            crate::Error::InvalidImage("squashfs: superblock magic mismatch".into())
-        })?;
-        if sb.major != 4 {
-            return Err(crate::Error::Unsupported(format!(
-                "squashfs: only version 4.x is supported (got {}.{})",
-                sb.major, sb.minor
-            )));
+        let mut buf = [0u8; 119];
+        let buf = &mut buf[..total.min(119) as usize];
+        dev.read_at(0, buf)?;
+        if !legacy::is_magic(buf) {
+            return Err(crate::Error::InvalidImage(
+                "squashfs: superblock magic mismatch".into(),
+            ));
         }
+        let (sb, info) = match legacy::sniff(buf) {
+            Some((false, 4)) => (Superblock::decode(buf), None),
+            Some((true, 4)) => {
+                return Err(crate::Error::Unsupported(
+                    "squashfs: big-endian 4.x images are not supported".into(),
+                ));
+            }
+            Some(_) => match legacy::parse_superblock(buf) {
+                Some((sb, info)) => (Some(sb), Some(info)),
+                None => (None, None),
+            },
+            None => {
+                return Err(crate::Error::Unsupported(
+                    "squashfs: unsupported version (only 1.x to 4.x exist)".into(),
+                ));
+            }
+        };
+        let sb = sb.ok_or_else(|| {
+            crate::Error::InvalidImage("squashfs: device too small to hold a superblock".into())
+        })?;
         // Validate the block size the same way `format` validates its
-        // option: a power of two in [4 KiB, 1 MiB], with `block_log`
-        // consistent with `block_size`. A malicious image can otherwise
-        // drive bogus block geometry through the read path.
-        if !sb.block_size.is_power_of_two() || sb.block_size < 4096 || sb.block_size > 1_048_576 {
+        // option: a power of two, with `block_log` consistent with
+        // `block_size`. A malicious image can otherwise drive bogus block
+        // geometry through the read path. 4.0 allows 4 KiB to 1 MiB;
+        // earlier versions went down to 512 bytes.
+        let min_block = if info.is_some() { 512 } else { 4096 };
+        if !sb.block_size.is_power_of_two()
+            || sb.block_size < min_block
+            || sb.block_size > 1_048_576
+        {
             return Err(crate::Error::InvalidImage(format!(
-                "squashfs: block_size {} must be a power of two between 4 KiB and 1 MiB",
+                "squashfs: block_size {} must be a power of two between {min_block} bytes and 1 MiB",
                 sb.block_size
             )));
         }
@@ -405,7 +503,21 @@ impl Squashfs {
                 sb.block_log, sb.block_size
             )));
         }
-        Ok(Self::with_superblock(sb, None))
+        let mut s = Self::with_parts(sb, info, None);
+        if info.is_some() {
+            // Decoding the root inode's metadata block tells zlib from the
+            // LZMA forks. A failure here is not fatal: the read that needs
+            // the block reports it.
+            let _ = s.read_inode_at(dev, s.root_ref());
+            // An LZMA fork magic settles it; under the stock magic go by
+            // what the block turned out to be.
+            if s.sb.compression == Compression::Gzip
+                && let Some(c) = s.codec.detected()
+            {
+                s.sb.compression = c;
+            }
+        }
+        Ok(s)
     }
 
     /// Begin building a fresh SquashFS image on `dev`. The returned
@@ -443,6 +555,7 @@ impl Squashfs {
             directory_table_start: u64::MAX,
             fragment_table_start: u64::MAX,
             export_table_start: u64::MAX,
+            big_endian: false,
         };
         Ok(Self::with_superblock(
             sb,
@@ -450,14 +563,28 @@ impl Squashfs {
         ))
     }
 
-    /// A handle on the image described by `sb`, with empty caches.
+    /// A handle on the version 4 image described by `sb`, with empty
+    /// caches.
     fn with_superblock(sb: Superblock, write_state: Option<writer::WriteState>) -> Self {
+        Self::with_parts(sb, None, write_state)
+    }
+
+    fn with_parts(
+        sb: Superblock,
+        legacy: Option<legacy::LegacyInfo>,
+        write_state: Option<writer::WriteState>,
+    ) -> Self {
         let meta_cache = Arc::new(metablock::MetaCache::new(
             metablock::DEFAULT_META_CACHE_BLOCKS,
         ));
+        let layout = legacy.map_or(codec::Layout::V4, |l| l.layout);
+        let codec = codec::Codec::new(sb.compression, layout);
         Self {
-            fragments: Self::fragment_table(&sb, &meta_cache),
+            fragments: Self::fragment_table(&sb, &codec, &meta_cache),
             sb,
+            codec,
+            legacy,
+            legacy_ids: OnceLock::new(),
             id_table: OnceLock::new(),
             meta_cache,
             xattr_reader: OnceLock::new(),
@@ -467,12 +594,13 @@ impl Squashfs {
 
     fn fragment_table(
         sb: &Superblock,
+        codec: &codec::Codec,
         meta_cache: &Arc<metablock::MetaCache>,
     ) -> Arc<fragment::FragmentTable> {
         Arc::new(fragment::FragmentTable::new(
             sb.fragment_table_start,
             sb.fragment_count,
-            sb.compression,
+            codec,
             Some(Arc::clone(meta_cache)),
         ))
     }
@@ -575,10 +703,11 @@ impl Squashfs {
         };
         let new_sb = state.flush(dev)?;
         self.sb = new_sb;
+        self.codec = codec::Codec::new(self.sb.compression, codec::Layout::V4);
         self.id_table = OnceLock::new();
         self.xattr_reader = OnceLock::new();
         self.meta_cache.clear();
-        self.fragments = Self::fragment_table(&self.sb, &self.meta_cache);
+        self.fragments = Self::fragment_table(&self.sb, &self.codec, &self.meta_cache);
         Ok(())
     }
 
@@ -598,7 +727,7 @@ impl Squashfs {
     fn inode_reader(&self) -> metablock::MetadataReader {
         metablock::MetadataReader::with_cache(
             self.sb.inode_table_start,
-            self.sb.compression,
+            &self.codec,
             Arc::clone(&self.meta_cache),
         )
     }
@@ -608,19 +737,31 @@ impl Squashfs {
     fn dir_reader(&self) -> metablock::MetadataReader {
         metablock::MetadataReader::with_cache(
             self.sb.directory_table_start,
-            self.sb.compression,
+            &self.codec,
             Arc::clone(&self.meta_cache),
         )
     }
 
     fn read_inode_at(&self, dev: &mut dyn BlockDevice, r: InodeRef) -> Result<inode::Inode> {
-        inode::read_inode(
-            dev,
-            &mut self.inode_reader(),
-            u64::from(r.block()),
-            r.offset(),
-            self.sb.block_size,
-        )
+        let mut mr = self.inode_reader();
+        if self.legacy.is_some() {
+            legacy::read_inode(
+                dev,
+                &mut mr,
+                self.codec.layout,
+                &self.sb,
+                u64::from(r.block()),
+                r.offset(),
+            )
+        } else {
+            inode::read_inode(
+                dev,
+                &mut mr,
+                u64::from(r.block()),
+                r.offset(),
+                self.sb.block_size,
+            )
+        }
     }
 
     fn resolve(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<inode::Inode> {
@@ -628,16 +769,29 @@ impl Squashfs {
         self.read_inode_at(dev, r)
     }
 
+    /// Walk from the root down to `path`. Each directory on the way is
+    /// decoded and listed once; the final component's inode is not read.
     fn resolve_ref_unchecked(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<InodeRef> {
-        directory::resolve_ref(
-            dev,
-            &mut self.inode_reader(),
-            &mut self.dir_reader(),
-            self.root_ref().as_raw(),
-            self.sb.block_size,
-            path,
-        )
-        .map(InodeRef::from_raw)
+        let mut current = self.root_ref();
+        for part in directory::split_path(path) {
+            let dir = match self.read_inode_at(dev, current)? {
+                inode::Inode::Dir(d) => d,
+                _ => {
+                    return Err(crate::Error::InvalidArgument(format!(
+                        "squashfs: component {part:?} is not a directory"
+                    )));
+                }
+            };
+            let entry = self
+                .raw_entries_of(dev, &dir)?
+                .into_iter()
+                .find(|e| e.name == part)
+                .ok_or_else(|| {
+                    crate::Error::InvalidArgument(format!("squashfs: no such entry {part:?}"))
+                })?;
+            current = InodeRef::from_raw(entry.inode_ref());
+        }
+        Ok(current)
     }
 
     /// The id table, loaded on first use. A failed load is not remembered,
@@ -647,13 +801,25 @@ impl Squashfs {
             return Ok(t);
         }
         let mut t = idtable::IdTable::new();
-        t.ensure_loaded(
-            dev,
-            self.sb.id_table_start,
-            self.sb.id_count,
-            self.sb.compression,
-        )?;
+        t.ensure_loaded(dev, self.sb.id_table_start, self.sb.id_count, &self.codec)?;
         Ok(self.id_table.get_or_init(|| t))
+    }
+
+    /// Owner and group of an inode, through whichever id tables the
+    /// image's version has.
+    fn ids_of(&self, dev: &mut dyn BlockDevice, hdr: &inode::InodeHeader) -> Result<(u32, u32)> {
+        let Some(info) = &self.legacy else {
+            let t = self.id_table(dev)?;
+            return Ok((t.resolve(hdr.uid_idx), t.resolve(hdr.gid_idx)));
+        };
+        let ids = match self.legacy_ids.get() {
+            Some(ids) => ids,
+            None => {
+                let ids = legacy::LegacyIds::load(dev, &self.sb, info)?;
+                self.legacy_ids.get_or_init(|| ids)
+            }
+        };
+        Ok((ids.uid(hdr.uid_idx), ids.gid(hdr.gid_idx, hdr.uid_idx)))
     }
 
     /// The xattr lookup table, loaded on first use. A failed load is not
@@ -663,13 +829,13 @@ impl Squashfs {
             return Ok(r);
         }
         let mut r = xattr::XattrReader::with_cache(Arc::clone(&self.meta_cache));
-        r.ensure_loaded(dev, self.sb.xattr_id_table_start, self.sb.compression)?;
+        r.ensure_loaded(dev, self.sb.xattr_id_table_start, &self.codec)?;
         Ok(self.xattr_reader.get_or_init(|| r))
     }
 
     fn meta_of(&self, dev: &mut dyn BlockDevice, resolved: &inode::Inode) -> Result<InodeMeta> {
-        let id_table = self.id_table(dev)?;
         let hdr = resolved.header();
+        let (uid, gid) = self.ids_of(dev, hdr)?;
         let file_size = match resolved {
             inode::Inode::File(f) => f.file_size,
             inode::Inode::Dir(d) => d.file_size as u64,
@@ -680,11 +846,13 @@ impl Squashfs {
             inode_number: hdr.inode_number,
             kind: resolved.entry_kind(),
             mode: hdr.permissions,
-            uid: id_table.resolve(hdr.uid_idx),
-            gid: id_table.resolve(hdr.gid_idx),
+            uid,
+            gid,
             mtime: hdr.mtime,
             file_size,
             xattr_index: resolved.xattr_index(),
+            nlink: resolved.nlink(),
+            rdev: resolved.rdev(),
         })
     }
 
@@ -693,7 +861,31 @@ impl Squashfs {
         if idx == u32::MAX || self.sb.xattr_id_table_start == u64::MAX {
             return Ok(Vec::new());
         }
-        self.xattr_reader(dev)?.fetch(dev, idx, self.sb.compression)
+        self.xattr_reader(dev)?.fetch(dev, idx, &self.codec)
+    }
+
+    fn raw_entries_of(
+        &self,
+        dev: &mut dyn BlockDevice,
+        dir: &inode::DirInode,
+    ) -> Result<Vec<directory::RawDirEntry>> {
+        // Every entry occupies at least a byte of the image, however well
+        // the directory table compresses; a listing that claims more is a
+        // decompression bomb.
+        let max = dev.total_size().min(MAX_DIR_ENTRIES) as usize;
+        let mut mr = self.dir_reader();
+        if self.legacy.is_some() {
+            legacy::read_directory_entries(dev, &mut mr, self.codec.layout, dir, max)
+        } else {
+            directory::read_directory_entries(
+                dev,
+                &mut mr,
+                dir.block_index,
+                dir.block_offset,
+                dir.file_size,
+                max,
+            )
+        }
     }
 
     fn entries_of(
@@ -701,22 +893,26 @@ impl Squashfs {
         dev: &mut dyn BlockDevice,
         dir: &inode::DirInode,
     ) -> Result<Vec<SquashfsDirEntry>> {
-        let raw = directory::read_directory_entries(
-            dev,
-            &mut self.dir_reader(),
-            dir.block_index,
-            dir.block_offset,
-            dir.file_size,
-        )?;
-        Ok(raw
-            .into_iter()
-            .map(|e| SquashfsDirEntry {
-                inode_ref: InodeRef::from_raw(e.inode_ref()),
+        let raw = self.raw_entries_of(dev, dir)?;
+        let mut out = Vec::with_capacity(raw.len());
+        for e in raw {
+            let inode_ref = InodeRef::from_raw(e.inode_ref());
+            let mut kind = directory::entry_kind_from_type(e.inode_type);
+            if kind == crate::fs::EntryKind::Unknown && self.legacy.is_some() {
+                // 1.x directory entries have no type code for fifos and
+                // sockets; the inode knows.
+                if let Ok(i) = self.read_inode_at(dev, inode_ref) {
+                    kind = i.entry_kind();
+                }
+            }
+            out.push(SquashfsDirEntry {
+                inode_ref,
                 inode: e.inode_number,
-                kind: directory::entry_kind_from_type(e.inode_type),
+                kind,
                 name: e.name,
-            })
-            .collect())
+            });
+        }
+        Ok(out)
     }
 
     fn read_handle_of<D: AsBlockDevice>(
@@ -727,12 +923,11 @@ impl Squashfs {
         SquashfsFileReadHandle::new(
             dev,
             f,
-            self.sb.compression,
+            &self.codec,
             Arc::clone(&self.fragments),
             self.sb.block_size,
         )
     }
-
     // ---- path-based read API --------------------------------------------
 
     /// Resolve a path to its inode metadata. uid/gid are looked up
@@ -767,6 +962,94 @@ impl Squashfs {
 
     pub fn superblock(&self) -> &Superblock {
         &self.sb
+    }
+
+    /// The compressor options stored after the superblock, when the image
+    /// was built with non-default ones (4.0 only). Reading never needs
+    /// them — every compressed block describes itself — but they say how
+    /// the image was made (for example LZ4 high-compression mode or the
+    /// XZ BCJ filters).
+    pub fn compressor_options(
+        &self,
+        dev: &mut dyn BlockDevice,
+    ) -> Result<Option<CompressorOptions>> {
+        self.ensure_read_mode("compressor_options")?;
+        if self.legacy.is_some() || self.sb.flags & FLAG_COMPRESSOR_OPTIONS == 0 {
+            return Ok(None);
+        }
+        let mb = metablock::read_metablock(dev, 96, &self.codec)?;
+        let word = |i: usize| -> Result<u32> {
+            mb.data
+                .get(i..i + 4)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                .map(u32::from_le_bytes)
+                .ok_or_else(|| {
+                    crate::Error::InvalidImage("squashfs: compressor options truncated".into())
+                })
+        };
+        Ok(match self.sb.compression {
+            Compression::Gzip => {
+                let tail = word(4)?;
+                Some(CompressorOptions::Gzip {
+                    level: word(0)?,
+                    window_size: tail as u16,
+                    strategies: (tail >> 16) as u16,
+                })
+            }
+            Compression::Xz => Some(CompressorOptions::Xz {
+                dictionary_size: word(0)?,
+                filters: word(4)?,
+            }),
+            Compression::Lzo => Some(CompressorOptions::Lzo {
+                algorithm: word(0)?,
+                level: word(4)?,
+            }),
+            Compression::Lz4 => Some(CompressorOptions::Lz4 {
+                version: word(0)?,
+                high_compression: word(4)? & 1 != 0,
+            }),
+            Compression::Zstd => Some(CompressorOptions::Zstd { level: word(0)? }),
+            Compression::Lzma | Compression::Unknown(_) => None,
+        })
+    }
+
+    /// Look an inode up by number through the export table (4.0 images
+    /// built with `-exports`, 3.1 images unless built with
+    /// `-no-exports`). `Ok(None)` when the image has no export table or
+    /// `inode_number` is outside `1..=inode_count`.
+    pub fn inode_ref_by_number(
+        &self,
+        dev: &mut dyn BlockDevice,
+        inode_number: u32,
+    ) -> Result<Option<InodeRef>> {
+        self.ensure_read_mode("inode_ref_by_number")?;
+        if self.sb.export_table_start == u64::MAX
+            || inode_number == 0
+            || inode_number > self.sb.inode_count
+        {
+            return Ok(None);
+        }
+        // An index of 64-bit metadata-block locations, then blocks of
+        // 1024 64-bit inode references each.
+        let idx = u64::from(inode_number - 1);
+        let overflow =
+            || crate::Error::InvalidImage("squashfs: export table offset overflow".into());
+        let at = self
+            .sb
+            .export_table_start
+            .checked_add(idx / 1024 * 8)
+            .ok_or_else(overflow)?;
+        let mut loc = [0u8; 8];
+        dev.read_at(at, &mut loc)?;
+        let mut mr = metablock::MetadataReader::with_cache(
+            self.codec.layout.u64(loc),
+            &self.codec,
+            Arc::clone(&self.meta_cache),
+        );
+        let (bytes, _, _) = mr.read(dev, 0, (idx % 1024) as usize * 8, 8)?;
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&bytes);
+        Ok(Some(InodeRef::from_raw(self.codec.layout.u64(raw))))
     }
 
     /// List a directory by absolute path. `/`, `""`, `.` all resolve to
@@ -807,7 +1090,7 @@ impl Squashfs {
         Ok(Box::new(FileReader::with_fragments(
             dev,
             &file_inode,
-            self.sb.compression,
+            &self.codec,
             Arc::clone(&self.fragments),
             self.sb.block_size,
         )))
@@ -1111,12 +1394,25 @@ impl crate::fs::Filesystem for Squashfs {
             gid: m.gid,
             size: m.file_size,
             blocks: m.file_size.div_ceil(512),
-            nlink: 1,
+            nlink: m.nlink,
             atime: m.mtime,
             mtime: m.mtime,
             ctime: m.mtime,
-            rdev: 0,
+            rdev: m.rdev,
             inode: m.inode_number,
+        })
+    }
+
+    fn statfs(&mut self, _dev: &mut dyn BlockDevice) -> Result<crate::fs::StatFs> {
+        let bs = self.sb.block_size.max(1);
+        Ok(crate::fs::StatFs {
+            block_size: bs,
+            blocks: self.sb.bytes_used.div_ceil(u64::from(bs)),
+            blocks_free: 0,
+            blocks_avail: 0,
+            inodes: u64::from(self.sb.inode_count),
+            inodes_free: 0,
+            name_max: 256,
         })
     }
 
@@ -1236,9 +1532,9 @@ mod tests {
     }
 
     #[test]
-    fn open_rejects_v3() {
+    fn open_rejects_unknown_major() {
         let mut dev = MemoryBackend::new(4096);
-        dev.write_at(0, &fake_sb(3, 1)).unwrap();
+        dev.write_at(0, &fake_sb(5, 1)).unwrap();
         let err = Squashfs::open(&mut dev).unwrap_err();
         match err {
             crate::Error::Unsupported(_) => {}

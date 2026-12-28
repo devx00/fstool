@@ -12,8 +12,8 @@ use std::sync::{Arc, OnceLock};
 
 use crate::Result;
 use crate::block::BlockDevice;
-use crate::fs::squashfs::Compression;
-use crate::fs::squashfs::metablock::{MetaCache, MetadataReader};
+use crate::fs::squashfs::codec::Codec;
+use crate::fs::squashfs::metablock::{METABLOCK_SIZE, MetaCache, MetadataReader};
 
 /// On-disk fragment table entry. The unused trailing `u32` is ignored.
 #[derive(Debug, Clone, Copy)]
@@ -33,9 +33,6 @@ impl FragmentEntry {
     }
 }
 
-/// Fragment entries per 8 KiB metablock.
-const ENTRIES_PER_METABLOCK: u32 = 512;
-
 /// Fragment-table lookups for one image.
 ///
 /// The L1 array of entry-metablock locations is read once, on first use,
@@ -43,13 +40,17 @@ const ENTRIES_PER_METABLOCK: u32 = 512;
 /// The entry metablocks go through the image's shared [`MetaCache`] when
 /// one is supplied, so opening many files whose tails are described by the
 /// same fragment-table block decodes that block once.
+///
+/// Versions 3 and 4 use 64-bit locations and 16-byte entries; version 2
+/// uses 32-bit locations and 8-byte entries (`u32` start, `u32` size).
+/// Version 1 has no fragments.
 #[derive(Debug)]
 pub struct FragmentTable {
     /// `fragment_table_start` from the superblock: the L1 array.
     table_start: u64,
     /// `fragment_count` from the superblock.
     count: u32,
-    compression: Compression,
+    codec: Codec,
     locations: OnceLock<Vec<u64>>,
     cache: Option<Arc<MetaCache>>,
 }
@@ -60,15 +61,24 @@ impl FragmentTable {
     pub fn new(
         table_start: u64,
         count: u32,
-        compression: Compression,
+        codec: impl Into<Codec>,
         cache: Option<Arc<MetaCache>>,
     ) -> Self {
         Self {
             table_start,
             count,
-            compression,
+            codec: codec.into(),
             locations: OnceLock::new(),
             cache,
+        }
+    }
+
+    /// Bytes per table entry and per L1 location.
+    fn widths(&self) -> (u32, usize) {
+        if self.codec.layout.major == 2 {
+            (8, 4)
+        } else {
+            (16, 8)
         }
     }
 
@@ -77,11 +87,13 @@ impl FragmentTable {
         if let Some(l) = self.locations.get() {
             return Ok(l);
         }
+        let (entry, loc) = self.widths();
+        let per_block = METABLOCK_SIZE as u32 / entry;
         // `count` is a raw u32 from disk: bound the array by what the
         // device could physically hold before allocating for it.
-        let blocks = u64::from(self.count).div_ceil(u64::from(ENTRIES_PER_METABLOCK));
+        let blocks = u64::from(self.count).div_ceil(u64::from(per_block));
         let bytes = blocks
-            .checked_mul(8)
+            .checked_mul(loc as u64)
             .filter(|&b| b <= dev.total_size())
             .ok_or_else(|| {
                 crate::Error::InvalidImage(format!(
@@ -91,12 +103,20 @@ impl FragmentTable {
             })?;
         let mut raw = vec![0u8; bytes as usize];
         dev.read_at(self.table_start, &mut raw)?;
-        let locs = raw
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|&c| u64::from_le_bytes(c))
-            .collect();
+        let layout = self.codec.layout;
+        let locs = if loc == 4 {
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u64::from(layout.u32(c)))
+                .collect()
+        } else {
+            raw.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| layout.u64(c))
+                .collect()
+        };
         Ok(self.locations.get_or_init(|| locs))
     }
 
@@ -109,16 +129,43 @@ impl FragmentTable {
                 self.count
             )));
         }
-        let mb_disk = self.locations(dev)?[(idx / ENTRIES_PER_METABLOCK) as usize];
-        let entry_idx_in_mb = (idx % ENTRIES_PER_METABLOCK) as usize;
+        let (entry, _) = self.widths();
+        let per_block = METABLOCK_SIZE as u32 / entry;
+        let mb_disk = self
+            .locations(dev)?
+            .get((idx / per_block) as usize)
+            .copied()
+            .ok_or_else(|| {
+                crate::Error::InvalidImage("squashfs: fragment table index truncated".into())
+            })?;
+        let at = (idx % per_block) as usize * entry as usize;
         let mut mr = match &self.cache {
-            Some(c) => MetadataReader::with_cache(mb_disk, self.compression, Arc::clone(c)),
-            None => MetadataReader::new(mb_disk, self.compression),
+            Some(c) => MetadataReader::with_cache(mb_disk, &self.codec, Arc::clone(c)),
+            None => MetadataReader::new(mb_disk, &self.codec),
         };
-        let (bytes, _, _) = mr.read(dev, 0, entry_idx_in_mb * 16, 16)?;
-        let start = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-        let size_word = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        Ok(FragmentEntry { start, size_word })
+        let (bytes, _, _) = mr.read(dev, 0, at, entry as usize)?;
+        let layout = self.codec.layout;
+        let word = |i: usize| -> u32 {
+            let mut b = [0u8; 4];
+            b.copy_from_slice(&bytes[i..i + 4]);
+            layout.u32(b)
+        };
+        Ok(if entry == 8 {
+            FragmentEntry {
+                start: u64::from(word(0)),
+                size_word: word(4),
+            }
+        } else {
+            let (hi, lo) = if layout.big_endian {
+                (word(0), word(4))
+            } else {
+                (word(4), word(0))
+            };
+            FragmentEntry {
+                start: (u64::from(hi) << 32) | u64::from(lo),
+                size_word: word(8),
+            }
+        })
     }
 }
 
@@ -128,7 +175,7 @@ fn read_fragment(
     dev: &mut dyn BlockDevice,
     fragment_table_start: u64,
     fragment_count: u32,
-    compression: Compression,
+    compression: crate::fs::squashfs::Compression,
     idx: u32,
 ) -> Result<FragmentEntry> {
     FragmentTable::new(fragment_table_start, fragment_count, compression, None).lookup(dev, idx)
@@ -138,6 +185,7 @@ fn read_fragment(
 mod tests {
     use super::*;
     use crate::block::MemoryBackend;
+    use crate::fs::squashfs::Compression;
     use crate::fs::squashfs::metablock::encode_uncompressed;
 
     /// Helper: write `entries` as a single metablock at `mb_disk`, then write

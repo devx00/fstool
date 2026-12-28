@@ -80,6 +80,8 @@ pub struct DirInode {
     /// Extended directories carry an xattr index; basic directories store
     /// `u32::MAX`.
     pub xattr_index: u32,
+    /// Hard-link count.
+    pub nlink: u32,
 }
 
 /// Regular file inode (basic + extended forms). Sizes are widened to
@@ -98,6 +100,8 @@ pub struct FileInode {
     pub block_sizes: Vec<u32>,
     /// Extended files carry an xattr index; basic files store `u32::MAX`.
     pub xattr_index: u32,
+    /// Hard-link count (basic files: 1).
+    pub nlink: u32,
 }
 
 impl FileInode {
@@ -113,6 +117,7 @@ pub struct SymlinkInode {
     pub header: InodeHeader,
     pub target: String,
     pub xattr_index: u32,
+    pub nlink: u32,
 }
 
 /// A decoded inode of any type. For inode kinds we don't fully decode
@@ -128,6 +133,10 @@ pub enum Inode {
         kind: EntryKind,
         /// Xattr index, or `u32::MAX` if absent (basic form).
         xattr_index: u32,
+        nlink: u32,
+        /// Device number of a block/char device, in the Linux `dev_t`
+        /// encoding; 0 for fifos and sockets.
+        rdev: u32,
     },
 }
 
@@ -147,6 +156,24 @@ impl Inode {
             Inode::File(_) => EntryKind::Regular,
             Inode::Symlink(_) => EntryKind::Symlink,
             Inode::Other { kind, .. } => *kind,
+        }
+    }
+
+    /// Hard-link count.
+    pub fn nlink(&self) -> u32 {
+        match self {
+            Inode::Dir(d) => d.nlink,
+            Inode::File(f) => f.nlink,
+            Inode::Symlink(s) => s.nlink,
+            Inode::Other { nlink, .. } => *nlink,
+        }
+    }
+
+    /// Device number for block/char devices, 0 otherwise.
+    pub fn rdev(&self) -> u32 {
+        match self {
+            Inode::Other { rdev, .. } => *rdev,
+            _ => 0,
         }
     }
 
@@ -225,7 +252,7 @@ fn decode_basic_dir(
     // 16 bytes after the header.
     let (buf, _, _) = read_bytes(dev, mr, block_rel, offset, 16)?;
     let block_index = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-    let _link_count = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+    let nlink = u32::from_le_bytes(buf[4..8].try_into().unwrap());
     let raw_file_size = u16::from_le_bytes(buf[8..10].try_into().unwrap());
     let block_offset = u16::from_le_bytes(buf[10..12].try_into().unwrap());
     let parent_inode = u32::from_le_bytes(buf[12..16].try_into().unwrap());
@@ -241,6 +268,7 @@ fn decode_basic_dir(
         file_size,
         parent_inode,
         xattr_index: u32::MAX,
+        nlink,
     }))
 }
 
@@ -253,7 +281,7 @@ fn decode_ext_dir(
 ) -> Result<Inode> {
     // 24 bytes after the header (we skip the index list that follows).
     let (buf, _, _) = read_bytes(dev, mr, block_rel, offset, 24)?;
-    let _link_count = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+    let nlink = u32::from_le_bytes(buf[0..4].try_into().unwrap());
     let raw_file_size = u32::from_le_bytes(buf[4..8].try_into().unwrap());
     let block_index = u32::from_le_bytes(buf[8..12].try_into().unwrap());
     let parent_inode = u32::from_le_bytes(buf[12..16].try_into().unwrap());
@@ -270,6 +298,7 @@ fn decode_ext_dir(
         file_size,
         parent_inode,
         xattr_index,
+        nlink,
     }))
 }
 
@@ -297,6 +326,7 @@ fn decode_basic_file(
         fragment_offset,
         block_sizes,
         xattr_index: u32::MAX,
+        nlink: 1,
     }))
 }
 
@@ -312,7 +342,7 @@ fn decode_ext_file(
     let blocks_start = u64::from_le_bytes(buf[0..8].try_into().unwrap());
     let file_size = u64::from_le_bytes(buf[8..16].try_into().unwrap());
     let _sparse = u64::from_le_bytes(buf[16..24].try_into().unwrap());
-    let _link_count = u32::from_le_bytes(buf[24..28].try_into().unwrap());
+    let nlink = u32::from_le_bytes(buf[24..28].try_into().unwrap());
     let fragment_index = u32::from_le_bytes(buf[28..32].try_into().unwrap());
     let fragment_offset = u32::from_le_bytes(buf[32..36].try_into().unwrap());
     let xattr_index = u32::from_le_bytes(buf[36..40].try_into().unwrap());
@@ -327,6 +357,7 @@ fn decode_ext_file(
         fragment_offset,
         block_sizes,
         xattr_index,
+        nlink,
     }))
 }
 
@@ -362,7 +393,12 @@ fn decode_device_inode(
         want += 4;
     }
     let (buf, _, _) = read_bytes(dev, mr, block_rel, offset, want)?;
-    let _link_count = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+    let nlink = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+    let rdev = if has_dev_word {
+        u32::from_le_bytes(buf[4..8].try_into().unwrap())
+    } else {
+        0
+    };
     let xattr_index = if is_ext {
         let xoff = if has_dev_word { 8 } else { 4 };
         u32::from_le_bytes(buf[xoff..xoff + 4].try_into().unwrap())
@@ -373,6 +409,8 @@ fn decode_device_inode(
         header,
         kind,
         xattr_index,
+        nlink,
+        rdev,
     })
 }
 
@@ -384,7 +422,7 @@ fn decode_symlink(
     header: InodeHeader,
 ) -> Result<Inode> {
     let (head, b2, o2) = read_bytes(dev, mr, block_rel, offset, 8)?;
-    let _link_count = u32::from_le_bytes(head[0..4].try_into().unwrap());
+    let nlink = u32::from_le_bytes(head[0..4].try_into().unwrap());
     let target_size = u32::from_le_bytes(head[4..8].try_into().unwrap());
     // SquashFS imposes 65535 as a hard upper bound; reject anything more.
     if target_size > 65535 {
@@ -393,9 +431,8 @@ fn decode_symlink(
         )));
     }
     let (raw, b3, o3) = read_bytes(dev, mr, b2, o2, target_size as usize)?;
-    let target = String::from_utf8(raw).map_err(|e| {
-        crate::Error::InvalidImage(format!("squashfs: symlink target is not utf-8: {e}"))
-    })?;
+    // Targets are bytes on disk; one that is not UTF-8 is shown lossily.
+    let target = lossy_string(raw);
     let xattr_index = if header.kind == INODE_EXT_SYMLINK {
         let (xbuf, _, _) = read_bytes(dev, mr, b3, o3, 4)?;
         u32::from_le_bytes(xbuf[0..4].try_into().unwrap())
@@ -406,12 +443,13 @@ fn decode_symlink(
         header,
         target,
         xattr_index,
+        nlink,
     }))
 }
 
 /// Number of full data blocks for a file given its size, the FS block
 /// size, and whether the tail is packed into a fragment block.
-fn full_block_count(file_size: u64, block_size: u64, has_fragment: bool) -> usize {
+pub(crate) fn full_block_count(file_size: u64, block_size: u64, has_fragment: bool) -> usize {
     if block_size == 0 {
         return 0;
     }
@@ -426,7 +464,7 @@ fn full_block_count(file_size: u64, block_size: u64, has_fragment: bool) -> usiz
 /// inode may carry, independent of device size. A 1 MiB block holding a
 /// 2^48-byte file needs ~2.7e8 entries, far beyond any real image; this
 /// cap keeps the upfront allocation bounded even on huge backing devices.
-const MAX_BLOCK_SIZE_ENTRIES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BLOCK_SIZE_ENTRIES: usize = 16 * 1024 * 1024;
 
 fn read_block_sizes(
     dev: &mut dyn BlockDevice,
@@ -456,6 +494,12 @@ fn read_block_sizes(
         sizes.push(u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()));
     }
     Ok((sizes, nb, no))
+}
+
+/// Names and symlink targets are bytes on disk; text that is not UTF-8 is
+/// shown with replacement characters rather than refused.
+pub(crate) fn lossy_string(raw: Vec<u8>) -> String {
+    String::from_utf8(raw).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// Thin wrapper around `MetadataReader::read` that returns the new cursor

@@ -26,6 +26,7 @@ use std::sync::Arc;
 use crate::Result;
 use crate::block::BlockDevice;
 use crate::fs::squashfs::Compression;
+use crate::fs::squashfs::codec::Codec;
 use crate::fs::squashfs::metablock::{MetaCache, MetadataReader, encode_metablock, read_metablock};
 
 /// Recognised key prefixes in the SquashFS xattr table.
@@ -80,10 +81,10 @@ impl XattrReader {
         }
     }
 
-    fn kv_reader(&self, compression: Compression) -> MetadataReader {
+    fn kv_reader(&self, codec: &Codec) -> MetadataReader {
         match &self.cache {
-            Some(c) => MetadataReader::with_cache(self.kv_start, compression, Arc::clone(c)),
-            None => MetadataReader::new(self.kv_start, compression),
+            Some(c) => MetadataReader::with_cache(self.kv_start, codec, Arc::clone(c)),
+            None => MetadataReader::new(self.kv_start, codec),
         }
     }
 
@@ -92,7 +93,7 @@ impl XattrReader {
         &mut self,
         dev: &mut dyn BlockDevice,
         xattr_table_start: u64,
-        compression: Compression,
+        codec: &Codec,
     ) -> Result<()> {
         if self.loaded {
             return Ok(());
@@ -130,13 +131,16 @@ impl XattrReader {
         let metablock_count = total_bytes.div_ceil(8192);
         // Locations array immediately follows the 16-byte header.
         let mut locs = vec![0u8; metablock_count * 8];
-        dev.read_at(xattr_table_start + 16, &mut locs)?;
+        let locs_at = xattr_table_start.checked_add(16).ok_or_else(|| {
+            crate::Error::InvalidImage("squashfs: xattr table offset overflow".into())
+        })?;
+        dev.read_at(locs_at, &mut locs)?;
         let mut entries = Vec::with_capacity(count as usize);
         let mut remaining = total_bytes;
         for i in 0..metablock_count {
             let off = i * 8;
             let mb_disk = u64::from_le_bytes(locs[off..off + 8].try_into().unwrap());
-            let mb = read_metablock(dev, mb_disk, compression)?;
+            let mb = read_metablock(dev, mb_disk, codec)?;
             let want = remaining.min(8192);
             if mb.data.len() < want {
                 return Err(crate::Error::InvalidImage(format!(
@@ -161,12 +165,7 @@ impl XattrReader {
     /// Fetch all K/V pairs for the xattr set at `idx`. Returns an empty
     /// list if `idx` is out of range or `u32::MAX` (the sentinel for "no
     /// xattrs"), which mirrors what mksquashfs writes.
-    pub fn fetch(
-        &self,
-        dev: &mut dyn BlockDevice,
-        idx: u32,
-        compression: Compression,
-    ) -> Result<Vec<Xattr>> {
+    pub fn fetch(&self, dev: &mut dyn BlockDevice, idx: u32, codec: &Codec) -> Result<Vec<Xattr>> {
         if idx == u32::MAX || idx as usize >= self.lookup.len() {
             return Ok(Vec::new());
         }
@@ -183,21 +182,25 @@ impl XattrReader {
         // value_size), so a count that could not fit in the set's declared
         // uncompressed size is bogus — reject it rather than looping (and
         // allocating) billions of times.
-        if (entry.count as u64) * 8 > entry._size as u64 {
+        if (entry.count as u64) * 8 > entry._size as u64
+            || u64::from(entry.count) > dev.total_size()
+        {
             return Err(crate::Error::InvalidImage(format!(
                 "squashfs: xattr set {idx} declares {} records in {} bytes",
                 entry.count, entry._size
             )));
         }
-        let mut out = Vec::with_capacity(entry.count as usize);
+        // The declared size is itself untrusted: reserve for a plausible
+        // set and let the vector grow as records really arrive.
+        let mut out = Vec::with_capacity((entry.count as usize).min(64));
         let mut mb_rel = meta_block_rel;
         let mut offset = in_block_offset;
         // One reader for the whole walk: consecutive records almost always
         // share a metablock, so this decompresses each block once instead of
         // once per record. A second reader serves out-of-line values so a
         // detour to another block doesn't evict the record cursor's block.
-        let mut mr = self.kv_reader(compression);
-        let mut ool = self.kv_reader(compression);
+        let mut mr = self.kv_reader(codec);
+        let mut ool = self.kv_reader(codec);
         for _ in 0..entry.count {
             let (kv, nb, no) = read_kv_record(dev, &mut mr, &mut ool, mb_rel, offset, entry._size)?;
             mb_rel = nb;
@@ -239,9 +242,8 @@ fn read_kv_record(
     mb_rel = nb;
     offset = no;
     let key_prefix = prefix_for_type(raw_type & XATTR_TYPE_MASK)?;
-    let name_str = std::str::from_utf8(&name_bytes)
-        .map_err(|e| crate::Error::InvalidImage(format!("squashfs: xattr name not utf-8: {e}")))?;
-    let key = format!("{}{}", key_prefix, name_str);
+    // Names are bytes on disk; one that is not UTF-8 is shown lossily.
+    let key = format!("{}{}", key_prefix, String::from_utf8_lossy(&name_bytes));
     // Value header: u32 size, then bytes.
     let (vh, nb, no) = mr.read(dev, mb_rel, offset, 4)?;
     mb_rel = nb;
@@ -467,9 +469,11 @@ mod tests {
         let mut dev = MemoryBackend::new(base + payload.len() as u64 + 64);
         dev.write_at(base, &payload).unwrap();
         let mut r = XattrReader::new();
-        r.ensure_loaded(&mut dev, base + hdr_off, Compression::Unknown(0))
+        r.ensure_loaded(&mut dev, base + hdr_off, &Compression::Unknown(0).into())
             .unwrap();
-        let read_set = r.fetch(&mut dev, 0, Compression::Unknown(0)).unwrap();
+        let read_set = r
+            .fetch(&mut dev, 0, &Compression::Unknown(0).into())
+            .unwrap();
         assert_eq!(read_set.len(), 2);
         assert_eq!(read_set[0].key, "user.color");
         assert_eq!(read_set[0].value, b"orange");
@@ -484,9 +488,11 @@ mod tests {
         let mut dev = MemoryBackend::new(payload.len() as u64 + 64);
         dev.write_at(0, &payload).unwrap();
         let mut r = XattrReader::new();
-        r.ensure_loaded(&mut dev, hdr_off, Compression::Unknown(0))
+        r.ensure_loaded(&mut dev, hdr_off, &Compression::Unknown(0).into())
             .unwrap();
-        let empty = r.fetch(&mut dev, 0, Compression::Unknown(0)).unwrap();
+        let empty = r
+            .fetch(&mut dev, 0, &Compression::Unknown(0).into())
+            .unwrap();
         assert_eq!(empty.len(), 0);
     }
 
@@ -525,10 +531,10 @@ mod tests {
         kv.extend_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
         let (mut dev, hdr) = crafted_table(&kv, 1, 17);
         let mut r = XattrReader::new();
-        r.ensure_loaded(&mut dev, hdr, Compression::Unknown(0))
+        r.ensure_loaded(&mut dev, hdr, &Compression::Unknown(0).into())
             .unwrap();
         assert!(matches!(
-            r.fetch(&mut dev, 0, Compression::Unknown(0)),
+            r.fetch(&mut dev, 0, &Compression::Unknown(0).into()),
             Err(crate::Error::InvalidImage(_))
         ));
     }
@@ -544,18 +550,20 @@ mod tests {
         kv.push(b'y');
         let (mut dev, hdr) = crafted_table(&kv, u32::MAX, kv.len() as u32);
         let mut r = XattrReader::new();
-        r.ensure_loaded(&mut dev, hdr, Compression::Unknown(0))
+        r.ensure_loaded(&mut dev, hdr, &Compression::Unknown(0).into())
             .unwrap();
         assert!(matches!(
-            r.fetch(&mut dev, 0, Compression::Unknown(0)),
+            r.fetch(&mut dev, 0, &Compression::Unknown(0).into()),
             Err(crate::Error::InvalidImage(_))
         ));
         // The same record with an honest count still decodes.
         let (mut dev, hdr) = crafted_table(&kv, 1, kv.len() as u32);
         let mut r = XattrReader::new();
-        r.ensure_loaded(&mut dev, hdr, Compression::Unknown(0))
+        r.ensure_loaded(&mut dev, hdr, &Compression::Unknown(0).into())
             .unwrap();
-        let set = r.fetch(&mut dev, 0, Compression::Unknown(0)).unwrap();
+        let set = r
+            .fetch(&mut dev, 0, &Compression::Unknown(0).into())
+            .unwrap();
         assert_eq!(set.len(), 1);
         assert_eq!(set[0].key, "user.x");
         assert_eq!(set[0].value, b"y");

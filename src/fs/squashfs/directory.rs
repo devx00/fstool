@@ -9,7 +9,7 @@
 use crate::Result;
 use crate::block::BlockDevice;
 use crate::fs::EntryKind;
-use crate::fs::squashfs::inode::{self, Inode};
+use crate::fs::squashfs::inode;
 use crate::fs::squashfs::metablock::MetadataReader;
 
 const DIR_HEADER_SIZE: usize = 12;
@@ -41,13 +41,15 @@ impl RawDirEntry {
 }
 
 /// Read the full set of entries for a directory. `mr` must be anchored at
-/// the directory table.
+/// the directory table. At most `max_entries` are returned; more is an
+/// error.
 pub fn read_directory_entries(
     dev: &mut dyn BlockDevice,
     mr: &mut MetadataReader,
     block_index: u32,
     block_offset: u16,
     listing_size: u32,
+    max_entries: usize,
 ) -> Result<Vec<RawDirEntry>> {
     let mut block: u64 = block_index as u64;
     let mut offset = block_offset as usize;
@@ -85,10 +87,13 @@ pub fn read_directory_entries(
             block = nb3;
             offset = no3;
             remaining = remaining.saturating_sub(name_size);
-            let name = String::from_utf8(name_bytes).map_err(|e| {
-                crate::Error::InvalidImage(format!("squashfs: directory name not utf-8: {e}"))
-            })?;
+            let name = inode::lossy_string(name_bytes);
             let inode_number = (base_inode as i64 + inode_offset_signed as i64) as u32;
+            if out.len() >= max_entries {
+                return Err(crate::Error::InvalidImage(
+                    "squashfs: directory has more entries than the image can hold".into(),
+                ));
+            }
             out.push(RawDirEntry {
                 name,
                 inode_block: start_block,
@@ -121,45 +126,4 @@ pub fn split_path(path: &str) -> Vec<&str> {
     path.split('/')
         .filter(|s| !s.is_empty() && *s != ".")
         .collect()
-}
-
-/// Walk from the inode at `root_ref` down to `path`, returning the inode
-/// reference of the final component. Each directory on the way is decoded
-/// and listed once; the final component's inode is *not* read. `inode_mr`
-/// must be anchored at the inode table, `dir_mr` at the directory table.
-pub fn resolve_ref(
-    dev: &mut dyn BlockDevice,
-    inode_mr: &mut MetadataReader,
-    dir_mr: &mut MetadataReader,
-    root_ref: u64,
-    block_size: u32,
-    path: &str,
-) -> Result<u64> {
-    let mut current = root_ref;
-    for part in split_path(path) {
-        let (block, offset) = inode::inode_ref(current);
-        let dir = match inode::read_inode(dev, inode_mr, block, offset, block_size)? {
-            Inode::Dir(d) => d,
-            _ => {
-                return Err(crate::Error::InvalidArgument(format!(
-                    "squashfs: component {part:?} is not a directory"
-                )));
-            }
-        };
-        let entries = read_directory_entries(
-            dev,
-            dir_mr,
-            dir.block_index,
-            dir.block_offset,
-            dir.file_size,
-        )?;
-        let entry = entries
-            .into_iter()
-            .find(|e| e.name == part)
-            .ok_or_else(|| {
-                crate::Error::InvalidArgument(format!("squashfs: no such entry {part:?}"))
-            })?;
-        current = entry.inode_ref();
-    }
-    Ok(current)
 }

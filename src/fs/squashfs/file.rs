@@ -5,9 +5,10 @@
 //! current block's payload sits in a `Vec<u8>` buffer; the next block is
 //! fetched lazily when the buffer drains.
 //!
-//! Compressed data and compressed fragment blocks return
-//! [`crate::Error::Unsupported`] on first access — the error is surfaced
-//! through `io::Read::read()` via `io::Error::other`.
+//! Compressed blocks and fragment blocks are decoded through the image's
+//! codec; a block needing a compressor that is not compiled in returns
+//! [`crate::Error::Unsupported`], surfaced through `io::Read::read()` via
+//! `io::Error::other`.
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
@@ -15,18 +16,16 @@ use std::sync::Arc;
 use crate::Result;
 use crate::block::BlockDevice;
 use crate::fs::FileReadHandle;
-use crate::fs::squashfs::Compression;
+use crate::fs::squashfs::codec::Codec;
 use crate::fs::squashfs::fragment::{FragmentEntry, FragmentTable};
 use crate::fs::squashfs::inode::FileInode;
-use crate::fs::squashfs::metablock::compression_to_algo;
 
 /// Streaming reader for a regular SquashFS file. Stays within one block
 /// (or fragment-tail) buffer at a time; never loads the entire file.
 pub struct FileReader<'a> {
     dev: &'a mut dyn BlockDevice,
-    /// Compression algorithm from the superblock (used only for error
-    /// messages when we hit a compressed block).
-    compression: Compression,
+    /// How the image frames and compresses its blocks.
+    codec: Codec,
     /// Where the fragment tail's block is looked up.
     fragments: Arc<FragmentTable>,
     /// Disk offset where the file's first data block starts.
@@ -59,18 +58,19 @@ impl<'a> FileReader<'a> {
     pub fn new(
         dev: &'a mut dyn BlockDevice,
         inode: &FileInode,
-        compression: Compression,
+        compression: crate::fs::squashfs::Compression,
         fragment_table_start: u64,
         fragment_count: u32,
         full_block_size: u32,
     ) -> Self {
+        let codec = Codec::from(compression);
         let fragments = Arc::new(FragmentTable::new(
             fragment_table_start,
             fragment_count,
-            compression,
+            &codec,
             None,
         ));
-        Self::with_fragments(dev, inode, compression, fragments, full_block_size)
+        Self::with_fragments(dev, inode, codec, fragments, full_block_size)
     }
 
     /// Like [`FileReader::new`], but looks the fragment tail up through an
@@ -78,13 +78,13 @@ impl<'a> FileReader<'a> {
     pub(crate) fn with_fragments(
         dev: &'a mut dyn BlockDevice,
         inode: &FileInode,
-        compression: Compression,
+        codec: impl Into<Codec>,
         fragments: Arc<FragmentTable>,
         full_block_size: u32,
     ) -> Self {
         Self {
             dev,
-            compression,
+            codec: codec.into(),
             fragments,
             next_disk_offset: inode.blocks_start,
             block_sizes: inode.block_sizes.clone(),
@@ -130,11 +130,12 @@ impl<'a> FileReader<'a> {
             } else {
                 load_block(
                     self.dev,
-                    self.compression,
+                    &self.codec,
                     self.next_disk_offset,
                     on_disk as usize,
                     uncompressed,
                     expected,
+                    true,
                     &mut self.scratch,
                     &mut self.buf,
                 )?;
@@ -151,7 +152,7 @@ impl<'a> FileReader<'a> {
             // then keep only our tail.
             load_fragment(
                 self.dev,
-                self.compression,
+                &self.codec,
                 &entry,
                 self.full_block_size,
                 &mut self.scratch,
@@ -189,28 +190,32 @@ impl<'a> Read for FileReader<'a> {
 /// Read the `on_disk`-byte data block at `disk_offset` and decode it into
 /// `out`, which ends up holding at most `cap` bytes: a stored block is
 /// trimmed to `cap`, a compressed one decodes straight into `out` with
-/// `cap` as the output limit (a larger payload is an error). `scratch`
-/// holds the compressed bytes. Both buffers keep their allocations, so a
-/// reader walking a file block by block stops allocating after the first
-/// block. On error `out` is left empty.
+/// `cap` as the output limit (a larger payload is an error). `exact`
+/// says the block is known to decode to exactly `cap` bytes, which the
+/// headerless vendor LZMA framings need to find the end of the stream.
+/// `scratch` holds the compressed bytes. Both buffers keep their
+/// allocations, so a reader walking a file block by block stops
+/// allocating after the first block. On error `out` is left empty.
 #[allow(clippy::too_many_arguments)]
 fn load_block(
     dev: &mut dyn BlockDevice,
-    compression: Compression,
+    codec: &Codec,
     disk_offset: u64,
     on_disk: usize,
     uncompressed: bool,
     cap: usize,
+    exact: bool,
     scratch: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let r = load_block_inner(
         dev,
-        compression,
+        codec,
         disk_offset,
         on_disk,
         uncompressed,
         cap,
+        exact,
         scratch,
         out,
     );
@@ -223,14 +228,22 @@ fn load_block(
 #[allow(clippy::too_many_arguments)]
 fn load_block_inner(
     dev: &mut dyn BlockDevice,
-    compression: Compression,
+    codec: &Codec,
     disk_offset: u64,
     on_disk: usize,
     uncompressed: bool,
     cap: usize,
+    exact: bool,
     scratch: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    // `on_disk` comes from a block-size word: nothing stored on the device
+    // can be longer than the device.
+    if on_disk as u64 > dev.total_size() {
+        return Err(crate::Error::InvalidImage(format!(
+            "squashfs: data block of {on_disk} bytes exceeds the device"
+        )));
+    }
     if uncompressed {
         // Stale bytes past the old length are overwritten by the read;
         // only newly grown space gets zeroed.
@@ -239,16 +252,10 @@ fn load_block_inner(
         out.truncate(cap);
         return Ok(());
     }
-    let algo = compression_to_algo(compression).ok_or_else(|| {
-        crate::Error::InvalidImage(format!(
-            "squashfs: unknown compressor id {}",
-            compression_label(compression)
-        ))
-    })?;
     scratch.resize(on_disk, 0);
     dev.read_at(disk_offset, scratch)?;
     out.resize(cap, 0);
-    let n = crate::compression::decompress_into(algo, scratch, out)?;
+    let n = codec.decompress_into(scratch, out, exact)?;
     out.truncate(n);
     Ok(())
 }
@@ -260,7 +267,7 @@ fn load_block_inner(
 /// mksquashfs-produced images).
 fn load_fragment(
     dev: &mut dyn BlockDevice,
-    compression: Compression,
+    codec: &Codec,
     entry: &FragmentEntry,
     full_block_size: u32,
     scratch: &mut Vec<u8>,
@@ -275,11 +282,12 @@ fn load_fragment(
     };
     load_block(
         dev,
-        compression,
+        codec,
         entry.start,
         on_disk,
         entry.is_uncompressed(),
         cap,
+        false,
         scratch,
         out,
     )
@@ -305,18 +313,6 @@ fn keep_tail(buf: &mut Vec<u8>, off: u32, len: u64) -> Result<()> {
     buf.copy_within(off..end, 0);
     buf.truncate(end - off);
     Ok(())
-}
-
-fn compression_label(c: Compression) -> &'static str {
-    match c {
-        Compression::Gzip => "gzip",
-        Compression::Lzma => "lzma",
-        Compression::Lzo => "lzo",
-        Compression::Xz => "xz",
-        Compression::Lz4 => "lz4",
-        Compression::Zstd => "zstd",
-        Compression::Unknown(_) => "unknown",
-    }
 }
 
 /// How a [`SquashfsFileReadHandle`] reaches its block device: either an
@@ -364,7 +360,7 @@ impl<'b> AsBlockDevice for &mut (dyn BlockDevice + 'b) {
 /// came from.
 pub struct SquashfsFileReadHandle<D> {
     dev: D,
-    compression: Compression,
+    codec: Codec,
     /// The image's fragment table, shared with every other handle (and the
     /// [`Squashfs`](super::Squashfs)) so the fragment-tail lookup reuses
     /// already decoded fragment-table blocks.
@@ -410,7 +406,7 @@ impl<D: AsBlockDevice> SquashfsFileReadHandle<D> {
     pub(crate) fn new(
         dev: D,
         inode: &FileInode,
-        compression: Compression,
+        codec: impl Into<Codec>,
         fragments: Arc<FragmentTable>,
         full_block_size: u32,
     ) -> Self {
@@ -426,7 +422,7 @@ impl<D: AsBlockDevice> SquashfsFileReadHandle<D> {
         }
         Self {
             dev,
-            compression,
+            codec: codec.into(),
             fragments,
             blocks_start: inode.blocks_start,
             block_sizes: inode.block_sizes.clone(),
@@ -462,7 +458,12 @@ impl<D: AsBlockDevice> SquashfsFileReadHandle<D> {
         let size_word = self.block_sizes[idx];
         let uncompressed = size_word & 0x0100_0000 != 0;
         let on_disk = size_word & 0x00FF_FFFF;
-        let disk_offset = self.blocks_start + self.block_disk_offsets[idx];
+        let disk_offset = self
+            .blocks_start
+            .checked_add(self.block_disk_offsets[idx])
+            .ok_or_else(|| {
+                crate::Error::InvalidImage("squashfs: data block offset overflow".into())
+            })?;
         let logical_start = u64::from(self.full_block_size) * idx as u64;
         let logical_end = (logical_start + u64::from(self.full_block_size)).min(self.len);
         let block_logical_len = (logical_end - logical_start) as usize;
@@ -475,11 +476,12 @@ impl<D: AsBlockDevice> SquashfsFileReadHandle<D> {
         } else {
             load_block(
                 self.dev.as_block_device(),
-                self.compression,
+                &self.codec,
                 disk_offset,
                 on_disk as usize,
                 uncompressed,
                 block_logical_len,
+                true,
                 &mut self.scratch,
                 &mut self.cached_buf,
             )?;
@@ -499,7 +501,7 @@ impl<D: AsBlockDevice> SquashfsFileReadHandle<D> {
         let entry: FragmentEntry = self.fragments.lookup(dev, self.fragment_index)?;
         load_fragment(
             dev,
-            self.compression,
+            &self.codec,
             &entry,
             self.full_block_size,
             &mut self.scratch,
@@ -698,7 +700,7 @@ mod tests {
         dev.write_at(0, &z).unwrap();
         dev.write_at(16 * 1024, &plain).unwrap();
         let (mut scratch, mut out) = (Vec::new(), vec![0xAA; 10]);
-        let gz = Compression::Gzip;
+        let gz = &Codec::from(crate::fs::squashfs::Compression::Gzip);
 
         let r = load_block(
             &mut dev,
@@ -707,6 +709,7 @@ mod tests {
             z.len(),
             false,
             4999,
+            false,
             &mut scratch,
             &mut out,
         );
@@ -714,7 +717,18 @@ mod tests {
         assert!(out.is_empty());
 
         for cap in [5000, 8192] {
-            load_block(&mut dev, gz, 0, z.len(), false, cap, &mut scratch, &mut out).unwrap();
+            load_block(
+                &mut dev,
+                gz,
+                0,
+                z.len(),
+                false,
+                cap,
+                false,
+                &mut scratch,
+                &mut out,
+            )
+            .unwrap();
             assert!(out == plain, "cap {cap}");
         }
 
@@ -725,6 +739,7 @@ mod tests {
             5000,
             true,
             4096,
+            false,
             &mut scratch,
             &mut out,
         )

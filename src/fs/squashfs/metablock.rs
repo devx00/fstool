@@ -5,9 +5,9 @@
 //! header. The header's lower 15 bits hold the on-disk length, and the high
 //! bit (`0x8000`) is set when the payload is stored uncompressed.
 //!
-//! This implementation only handles uncompressed metablocks. When a
-//! compressed block is encountered we return [`crate::Error::Unsupported`]
-//! naming the algorithm, so callers can surface a clear message.
+//! Compressed blocks are decoded through the image's [`Codec`]; versions
+//! 1–3 store the length word in the image's byte order and may put a
+//! check byte after it.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::Result;
 use crate::block::BlockDevice;
 use crate::fs::squashfs::Compression;
+use crate::fs::squashfs::codec::Codec;
 
 /// Maximum uncompressed size of a metablock.
 pub const METABLOCK_SIZE: usize = 8192;
@@ -38,11 +39,11 @@ pub struct Metablock {
 pub fn read_metablock(
     dev: &mut dyn BlockDevice,
     disk_offset: u64,
-    compression: Compression,
+    codec: &Codec,
 ) -> Result<Metablock> {
     let mut header = [0u8; 2];
     dev.read_at(disk_offset, &mut header)?;
-    let raw = u16::from_le_bytes(header);
+    let raw = codec.layout.u16(header);
     let uncompressed = raw & METABLOCK_UNCOMPRESSED != 0;
     let on_disk_len = (raw & 0x7FFF) as usize;
     if on_disk_len == 0 || on_disk_len > METABLOCK_SIZE {
@@ -50,32 +51,32 @@ pub fn read_metablock(
             "squashfs: metablock at {disk_offset} has invalid on-disk size {on_disk_len}"
         )));
     }
+    // Versions 1–3 built with `-check_data` put one byte between the
+    // length word and the payload.
+    let header_len = 2 + usize::from(codec.layout.check_data);
+    let payload_at = disk_offset
+        .checked_add(header_len as u64)
+        .ok_or_else(|| crate::Error::InvalidImage("squashfs: metablock offset overflow".into()))?;
     let data = if uncompressed {
         let mut payload = vec![0u8; on_disk_len];
-        dev.read_at(disk_offset + 2, &mut payload)?;
+        dev.read_at(payload_at, &mut payload)?;
         payload
     } else {
-        let algo = compression_to_algo(compression).ok_or_else(|| {
-            crate::Error::InvalidImage(format!(
-                "squashfs: unknown compressor id {}",
-                compression_label(compression)
-            ))
-        })?;
         // The compressed bytes are only needed while decoding: stage them
         // on the stack, and decode straight into the block's own
         // (cache-owned) buffer, capped at one metablock — a larger
         // payload is an error.
         let mut payload = [0u8; METABLOCK_SIZE];
         let payload = &mut payload[..on_disk_len];
-        dev.read_at(disk_offset + 2, payload)?;
+        dev.read_at(payload_at, payload)?;
         let mut data = vec![0u8; METABLOCK_SIZE];
-        let n = crate::compression::decompress_into(algo, payload, &mut data)?;
+        let n = codec.decompress_into(payload, &mut data, false)?;
         data.truncate(n);
         data
     };
     Ok(Metablock {
         data,
-        on_disk_size: (on_disk_len + 2) as u32,
+        on_disk_size: (on_disk_len + header_len) as u32,
     })
 }
 
@@ -143,10 +144,10 @@ impl MetaCache {
         &self,
         dev: &mut dyn BlockDevice,
         disk_offset: u64,
-        compression: Compression,
+        codec: &Codec,
     ) -> Result<Arc<Metablock>> {
         if self.capacity == 0 {
-            return Ok(Arc::new(read_metablock(dev, disk_offset, compression)?));
+            return Ok(Arc::new(read_metablock(dev, disk_offset, codec)?));
         }
         {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -159,7 +160,7 @@ impl MetaCache {
             }
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let mb = Arc::new(read_metablock(dev, disk_offset, compression)?);
+        let mb = Arc::new(read_metablock(dev, disk_offset, codec)?);
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if inner.map.len() >= self.capacity && !inner.map.contains_key(&disk_offset) {
             // Linear scan for the least-recently-used entry: the cache is
@@ -217,9 +218,8 @@ impl MetaCache {
 pub struct MetadataReader {
     /// Disk offset of the first metablock in this table.
     base: u64,
-    /// Compression algorithm advertised by the superblock — only used to
-    /// produce a precise error string when a compressed block is hit.
-    compression: Compression,
+    /// How the image frames and compresses its blocks.
+    codec: Codec,
     /// Cached metablock and the byte offset of its header relative to `base`.
     cached: Option<CachedBlock>,
     /// Image-wide cache consulted before the device, when present.
@@ -235,10 +235,10 @@ struct CachedBlock {
 }
 
 impl MetadataReader {
-    pub fn new(base: u64, compression: Compression) -> Self {
+    pub fn new(base: u64, codec: impl Into<Codec>) -> Self {
         Self {
             base,
-            compression,
+            codec: codec.into(),
             cached: None,
             shared: None,
         }
@@ -246,10 +246,10 @@ impl MetadataReader {
 
     /// Like [`MetadataReader::new`], but looks blocks up in (and adds them
     /// to) the image-wide `cache` before going to the device.
-    pub fn with_cache(base: u64, compression: Compression, cache: Arc<MetaCache>) -> Self {
+    pub fn with_cache(base: u64, codec: impl Into<Codec>, cache: Arc<MetaCache>) -> Self {
         Self {
             base,
-            compression,
+            codec: codec.into(),
             cached: None,
             shared: Some(cache),
         }
@@ -267,8 +267,8 @@ impl MetadataReader {
             crate::Error::InvalidImage("squashfs: metablock offset overflowed u64".into())
         })?;
         let block = match &self.shared {
-            Some(cache) => cache.get(dev, disk_offset, self.compression)?,
-            None => Arc::new(read_metablock(dev, disk_offset, self.compression)?),
+            Some(cache) => cache.get(dev, disk_offset, &self.codec)?,
+            None => Arc::new(read_metablock(dev, disk_offset, &self.codec)?),
         };
         self.cached = Some(CachedBlock { disk_rel, block });
         Ok(())
@@ -336,18 +336,6 @@ impl MetadataReader {
     }
 }
 
-fn compression_label(c: Compression) -> &'static str {
-    match c {
-        Compression::Gzip => "gzip",
-        Compression::Lzma => "lzma",
-        Compression::Lzo => "lzo",
-        Compression::Xz => "xz",
-        Compression::Lz4 => "lz4",
-        Compression::Zstd => "zstd",
-        Compression::Unknown(_) => "unknown",
-    }
-}
-
 /// Build a metablock prefix (2-byte header + payload) for the given payload,
 /// marking it as uncompressed. Used by the writer and by hand-crafted test
 /// fixtures elsewhere in this module.
@@ -405,7 +393,7 @@ mod tests {
         let encoded = encode_uncompressed(&payload);
         let mut dev = MemoryBackend::new(64);
         dev.write_at(0, &encoded).unwrap();
-        let mb = read_metablock(&mut dev, 0, Compression::Gzip).unwrap();
+        let mb = read_metablock(&mut dev, 0, &Compression::Gzip.into()).unwrap();
         assert_eq!(mb.data, payload);
         assert_eq!(mb.on_disk_size as usize, encoded.len());
     }
@@ -416,7 +404,7 @@ mod tests {
         // 4-byte "compressed" payload, no uncompressed bit set.
         dev.write_at(0, &4u16.to_le_bytes()).unwrap();
         dev.write_at(2, &[0xAA, 0xBB, 0xCC, 0xDD]).unwrap();
-        let err = read_metablock(&mut dev, 0, Compression::Zstd).unwrap_err();
+        let err = read_metablock(&mut dev, 0, &Compression::Zstd.into()).unwrap_err();
         let msg = format!("{err}");
         assert!(msg.contains("zstd"), "expected zstd in message: {msg}");
     }
@@ -450,7 +438,7 @@ mod tests {
         dev.write_at(0, &image).unwrap();
         let c = MetaCache::new(2);
         let get = |dev: &mut MemoryBackend, i: usize| {
-            c.get(dev, offs[i], Compression::Gzip).unwrap().data[0]
+            c.get(dev, offs[i], &Compression::Gzip.into()).unwrap().data[0]
         };
         assert_eq!(get(&mut dev, 0), 0); // miss
         assert_eq!(get(&mut dev, 1), 1); // miss
