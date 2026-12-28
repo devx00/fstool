@@ -153,7 +153,7 @@ alloc = []
 #
 # which drops `clap` and `rustyline` (and their ~30 transitive crates)
 # while keeping every format.
-codecs = ["gzip", "xz", "lzma", "lz4", "zstd", "lzo", "bzip2", "deflate64", "zip-legacy", "zip-aes", "cab", "amiga-lzx", "lha", "arc", "sit", "sevenz", "sevenz-aes", "sevenz-write", "rar", "lzfse", "dmg-bzip2", "dmg-lzfse", "dmg-write-zlib", "dmg-write-bzip2", "dmg-write-lzma", "dmg-write-lzfse"]
+codecs = ["gzip", "xz", "lzma", "lz4", "zstd", "lzo", "bzip2", "brotli", "lzip", "compress", "deflate64", "zip-legacy", "zip-aes", "cab", "amiga-lzx", "lha", "arc", "sit", "sevenz", "sevenz-aes", "sevenz-write", "rar", "lzfse", "dmg-bzip2", "dmg-lzfse", "dmg-write-zlib", "dmg-write-bzip2", "dmg-write-lzma", "dmg-write-lzfse"]
 
 # ---------------------------------------------------------------------
 # Filesystems. One feature per backend, every one on by default through
@@ -478,6 +478,12 @@ zstd = ["std", "dep:compcol", "compcol/zstd"]
 lzo = ["std", "dep:compcol", "compcol/lzo"]
 # bzip2: `.tar.bz2` streaming I/O and zip method 12, read and write.
 bzip2 = ["std", "dep:compcol", "compcol/bzip2"]
+# Whole-file wrappers read by `compression`: brotli (`.br`), lzip (`.lz`,
+# the member framing is in-tree, around compcol's LZMA decoder) and Unix
+# `compress` (`.Z`).
+brotli = ["std", "dep:compcol", "compcol/brotli"]
+lzip = ["lzma"]
+compress = ["std", "dep:compcol", "compcol/lzw"]
 # LZFSE decoder (compcol). Reads the LZFSE-compressed files of HFS+ and
 # APFS volumes (decmpfs types 11 and 12) and, with `dmg-lzfse`, ULFO disk
 # images. The LZVN that decmpfs types 7 and 8 use is decoded in the crate

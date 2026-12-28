@@ -53,6 +53,16 @@ pub enum Algo {
     /// bzip2 (`.tar.bz2`, zip method 12). The `bzip2` feature gates the
     /// codec.
     Bzip2,
+    /// lzip (`.lz`): LZMA members with a CRC-32 trailer, any number of
+    /// them concatenated. Read-only; the `lzip` feature gates it.
+    Lzip,
+    /// Unix `compress` (`.Z`): LZW, 9 to 16 bits. The `compress` feature
+    /// gates the codec.
+    Compress,
+    /// Brotli (`.br`). The format has no magic number, so it is never
+    /// auto-detected from content: only a `.br` name or an explicit
+    /// choice selects it. The `brotli` feature gates the codec.
+    Brotli,
 }
 
 impl Algo {
@@ -68,6 +78,9 @@ impl Algo {
             Self::Zstd => "zstd",
             Self::Lzo => "lzo",
             Self::Bzip2 => "bzip2",
+            Self::Lzip => "lzip",
+            Self::Compress => "compress",
+            Self::Brotli => "brotli",
         }
     }
 
@@ -83,6 +96,9 @@ impl Algo {
             Self::Zstd => cfg!(feature = "zstd"),
             Self::Lzo => cfg!(feature = "lzo"),
             Self::Bzip2 => cfg!(feature = "bzip2"),
+            Self::Lzip => cfg!(feature = "lzip"),
+            Self::Compress => cfg!(feature = "compress"),
+            Self::Brotli => cfg!(feature = "brotli"),
         }
     }
 
@@ -106,41 +122,122 @@ impl Algo {
             Some(Self::Lzo)
         } else if lower.ends_with(".bz2") || lower.ends_with(".tbz2") || lower.ends_with(".tbz") {
             Some(Self::Bzip2)
+        } else if lower.ends_with(".lz") {
+            Some(Self::Lzip)
+        } else if lower.ends_with(".z") || lower.ends_with(".taz") {
+            Some(Self::Compress)
+        } else if lower.ends_with(".br") {
+            Some(Self::Brotli)
         } else {
             None
         }
     }
 }
 
-/// Sniff the first few bytes of a stream and decide whether it's
-/// compressed and with which algorithm. Returns `None` for plain (no
-/// magic match) input. Caller must supply at least 6 bytes for the
-/// detection to cover every supported codec.
+/// Bytes [`detect_magic`] wants to see to apply every check it has. A
+/// shorter prefix still works, with weaker checks (and never as `.lzma`,
+/// whose header has no magic and needs 13 bytes to be told apart).
+pub const DETECT_PREFIX_LEN: usize = 16;
+
+/// Sniff the first bytes of a stream and decide whether it's compressed
+/// and with which algorithm. Returns `None` for plain (no magic match)
+/// input. Supply [`DETECT_PREFIX_LEN`] bytes where the input has them.
+///
+/// Never returns [`Algo::Brotli`], [`Algo::Lzo`] or [`Algo::Zlib`]: those
+/// streams carry no magic and must be chosen by the caller.
 pub fn detect_magic(prefix: &[u8]) -> Option<Algo> {
-    if prefix.len() >= 2 && prefix[0] == 0x1F && prefix[1] == 0x8B {
-        return Some(Algo::Gzip);
+    match prefix {
+        // gzip: ID1 ID2, then CM = 8 (deflate) and no reserved FLG bit.
+        [0x1F, 0x8B, rest @ ..] => match rest {
+            [cm, flg, ..] => *cm == 8 && flg & 0xE0 == 0,
+            [cm] => *cm == 8,
+            [] => true,
+        }
+        .then_some(Algo::Gzip),
+        // compress: magic, then `block_mode | maxbits` with two reserved
+        // bits clear and maxbits in 9..=16.
+        [0x1F, 0x9D, rest @ ..] => rest
+            .first()
+            .is_none_or(|f| f & 0x60 == 0 && (9..=16).contains(&(f & 0x1F)))
+            .then_some(Algo::Compress),
+        [0xFD, b'7', b'z', b'X', b'Z', 0x00, ..] => Some(Algo::Xz),
+        [0x28, 0xB5, 0x2F, 0xFD, ..] => Some(Algo::Zstd),
+        // LZ4 frame, or the legacy format (`lz4 -l`, kernel images).
+        [0x04, 0x22, 0x4D, 0x18, ..] | [0x02, 0x21, 0x4C, 0x18, ..] => Some(Algo::Lz4),
+        // A skippable frame is legal in both zstd and LZ4 streams: what
+        // follows it decides.
+        [0x50..=0x5F, 0x2A, 0x4D, 0x18, ..] => after_skippable(prefix),
+        // bzip2: "BZh", the block-size digit, then a block header or (for
+        // an empty stream) the end-of-stream marker.
+        [b'B', b'Z', b'h', b'1'..=b'9', rest @ ..] => rest
+            .get(..6)
+            .is_none_or(|m| m == b"\x31\x41\x59\x26\x53\x59" || m == b"\x17\x72\x45\x38\x50\x90")
+            .then_some(Algo::Bzip2),
+        // lzip: magic, version 0 or 1, a legal dictionary size.
+        [b'L', b'Z', b'I', b'P', rest @ ..] => match rest {
+            [version, dict, ..] => *version <= 1 && lzip_dict_size(*dict).is_some(),
+            [version] => *version <= 1,
+            [] => true,
+        }
+        .then_some(Algo::Lzip),
+        [0x5D, ..] => lzma_alone_header(prefix).then_some(Algo::Lzma),
+        // LZO and brotli have no framing magic: the caller must declare
+        // them out-of-band.
+        _ => None,
     }
-    if prefix.len() >= 6 && &prefix[0..6] == b"\xfd7zXZ\x00" {
-        return Some(Algo::Xz);
+}
+
+/// Walk the skippable frames at the head of `p` (magic
+/// `0x184D2A50..=0x184D2A5F`, u32 size, payload) and classify what comes
+/// after them. `None` when `p` ends first.
+fn after_skippable(mut p: &[u8]) -> Option<Algo> {
+    loop {
+        match p {
+            [0x50..=0x5F, 0x2A, 0x4D, 0x18, a, b, c, d, rest @ ..] => {
+                let size = usize::try_from(u32::from_le_bytes([*a, *b, *c, *d])).ok()?;
+                p = rest.get(size..)?;
+            }
+            [0x50..=0x5F, 0x2A, 0x4D, 0x18, ..] | [] => return None,
+            _ => return detect_magic(p).filter(|a| matches!(a, Algo::Zstd | Algo::Lz4)),
+        }
     }
-    if prefix.len() >= 4 && &prefix[0..4] == b"\x28\xb5\x2f\xfd" {
-        return Some(Algo::Zstd);
+}
+
+/// The 13-byte `.lzma` ("LZMA alone") header has no magic, so recognise
+/// only what encoders actually write: the default properties byte `0x5D`
+/// (lc=3, lp=0, pb=2); a dictionary size of `2^n` or `2^n + 2^(n-1)`, at
+/// least 4 KiB (or all ones); an uncompressed size that is unknown (all
+/// ones) or below 256 GiB; and, where the prefix reaches it, the zero
+/// byte every LZMA range coder starts with. Other property bytes are
+/// legal but indistinguishable from arbitrary data: name the file
+/// `.lzma` or pass the algorithm explicitly for those.
+fn lzma_alone_header(p: &[u8]) -> bool {
+    let Some(&[0x5D, d0, d1, d2, d3, s0, s1, s2, s3, s4, s5, s6, s7]) = p.first_chunk::<13>()
+    else {
+        return false;
+    };
+    let dict = u32::from_le_bytes([d0, d1, d2, d3]);
+    let size = u64::from_le_bytes([s0, s1, s2, s3, s4, s5, s6, s7]);
+    let dict_ok = dict == u32::MAX
+        || (dict >= 4096 && {
+            let top = 1u32 << (31 - dict.leading_zeros());
+            dict == top || dict == top + top / 2
+        });
+    let size_ok = size == u64::MAX || size < (1 << 38);
+    dict_ok && size_ok && p.get(13).is_none_or(|b| *b == 0)
+}
+
+/// Decode the dictionary-size byte of an lzip header: bits 4-0 are the
+/// base-2 logarithm of a base size, bits 7-5 the number of sixteenths of
+/// that base to subtract. `None` outside lzip's 4 KiB ..= 512 MiB.
+fn lzip_dict_size(coded: u8) -> Option<u32> {
+    let log = u32::from(coded & 0x1F);
+    if !(12..=29).contains(&log) {
+        return None;
     }
-    if prefix.len() >= 4 && &prefix[0..4] == b"\x04\x22\x4d\x18" {
-        return Some(Algo::Lz4);
-    }
-    // bzip2: "BZh" then the block-size digit '1'..'9'.
-    if prefix.len() >= 4 && &prefix[0..3] == b"BZh" && prefix[3].is_ascii_digit() {
-        return Some(Algo::Bzip2);
-    }
-    // Legacy LZMA1 stream: 0x5D 0x00 0x00 then a little-endian dict
-    // size. Heuristic, not strict — adjust if a false positive shows up.
-    if prefix.len() >= 3 && prefix[0] == 0x5D && prefix[1] == 0x00 && prefix[2] == 0x00 {
-        return Some(Algo::Lzma);
-    }
-    // LZO has no standard framing magic. We can't auto-detect it; the
-    // caller must declare the algorithm out-of-band.
-    None
+    let base = 1u32 << log;
+    let size = base - (base / 16) * u32::from(coded >> 5);
+    (size >= 4096).then_some(size)
 }
 
 /// One-shot block decompression. `compressed` is the encoded payload;
@@ -157,6 +254,9 @@ pub fn decompress(algo: Algo, compressed: &[u8], max_out: usize) -> Result<Vec<u
         Algo::Zstd => decompress_zstd(compressed, max_out),
         Algo::Lzo => decompress_lzo(compressed, max_out),
         Algo::Bzip2 => decompress_bzip2(compressed, max_out),
+        Algo::Lzip | Algo::Compress | Algo::Brotli => {
+            read_limited(algo, wrapper::reader(algo, compressed)?, max_out as u64)
+        }
     }
 }
 
@@ -172,6 +272,9 @@ pub fn compress(algo: Algo, plain: &[u8]) -> Result<Vec<u8>> {
         Algo::Zstd => compress_zstd(plain),
         Algo::Lzo => compress_lzo(plain),
         Algo::Bzip2 => compress_bzip2(plain),
+        Algo::Lzip => Err(read_only(algo)),
+        Algo::Compress => compress_lzw(plain),
+        Algo::Brotli => compress_brotli(plain),
     }
 }
 
@@ -253,8 +356,12 @@ pub fn compress_into(algo: Algo, plain: &[u8], out: &mut Vec<u8>) -> Result<()> 
         }
         #[allow(unreachable_patterns)]
         _ => {
-            let _ = (plain, &out);
-            Err(disabled(algo))
+            // Disabled codecs report their feature; the wrapper-only
+            // codecs (`.Z`, brotli) have no in-place encoder.
+            let v = compress(algo, plain)?;
+            out.clear();
+            out.extend_from_slice(&v);
+            Ok(())
         }
     }
 }
@@ -273,6 +380,7 @@ pub fn make_reader<'a, R: std::io::Read + 'a>(
         Algo::Zstd => make_reader_zstd(reader),
         Algo::Lzo => make_reader_lzo(reader),
         Algo::Bzip2 => make_reader_bzip2(reader),
+        Algo::Lzip | Algo::Compress | Algo::Brotli => wrapper::reader(algo, reader),
     }
 }
 
@@ -293,6 +401,9 @@ pub fn make_writer<'a, W: std::io::Write + 'a>(
         Algo::Zstd => make_writer_zstd(writer),
         Algo::Lzo => make_writer_lzo(writer),
         Algo::Bzip2 => make_writer_bzip2(writer),
+        Algo::Lzip => Err(read_only(algo)),
+        Algo::Compress => make_writer_lzw(writer),
+        Algo::Brotli => make_writer_brotli(writer),
     }
 }
 
@@ -301,6 +412,24 @@ fn disabled(algo: Algo) -> crate::Error {
     crate::Error::Unsupported(format!(
         "{} support is disabled — rebuild fstool with `--features {}`",
         algo.name(),
+        algo.feature()
+    ))
+}
+
+impl Algo {
+    /// The Cargo feature that enables this algorithm.
+    fn feature(self) -> &'static str {
+        match self {
+            Self::Zlib => "gzip",
+            other => other.name(),
+        }
+    }
+}
+
+/// lzip is decoded, never written.
+fn read_only(algo: Algo) -> crate::Error {
+    crate::Error::Unsupported(format!(
+        "{} compression is not supported (the codec is read-only)",
         algo.name()
     ))
 }
@@ -563,7 +692,6 @@ fn cc_compress_into<A: compcol::Algorithm>(plain: &[u8], out: &mut Vec<u8>) -> R
     feature = "gzip",
     feature = "xz",
     feature = "zstd",
-    feature = "lz4",
     feature = "lzma",
     feature = "bzip2"
 ))]
@@ -799,7 +927,8 @@ fn compress_lz4(_plain: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(feature = "lz4")]
 fn make_reader_lz4<'a, R: std::io::Read + 'a>(r: R) -> Result<Box<dyn std::io::Read + 'a>> {
-    Ok(cc_reader::<compcol::lz4::frame::LZ4Frame, _>(r))
+    // Frames, skippable frames and the legacy format, concatenated.
+    wrapper::reader(Algo::Lz4, r)
 }
 
 #[cfg(not(feature = "lz4"))]
@@ -953,43 +1082,238 @@ fn make_writer_bzip2<'a, W: std::io::Write + 'a>(_w: W) -> Result<Box<dyn std::i
     Err(disabled(Algo::Bzip2))
 }
 
+// ================= compress (.Z) / brotli encoders =================
+//
+// Decoding of these (and of lzip) lives in `wrapper`; compcol also has
+// the encoders, so the block and stream write APIs cover them.
+
+#[cfg(feature = "compress")]
+fn compress_lzw(plain: &[u8]) -> Result<Vec<u8>> {
+    compcol::vec::compress_to_vec::<compcol::lzw::Lzw>(plain).map_err(|e| {
+        crate::Error::Io(std::io::Error::other(format!(
+            "compress encode failed: {e}"
+        )))
+    })
+}
+
+#[cfg(not(feature = "compress"))]
+fn compress_lzw(_plain: &[u8]) -> Result<Vec<u8>> {
+    Err(disabled(Algo::Compress))
+}
+
+#[cfg(feature = "compress")]
+fn make_writer_lzw<'a, W: std::io::Write + 'a>(w: W) -> Result<Box<dyn std::io::Write + 'a>> {
+    use compcol::Algorithm;
+    Ok(Box::new(compcol::io::EncoderWriter::new(
+        w,
+        compcol::lzw::Lzw::encoder(),
+    )))
+}
+
+#[cfg(not(feature = "compress"))]
+fn make_writer_lzw<'a, W: std::io::Write + 'a>(_w: W) -> Result<Box<dyn std::io::Write + 'a>> {
+    Err(disabled(Algo::Compress))
+}
+
+#[cfg(feature = "brotli")]
+fn compress_brotli(plain: &[u8]) -> Result<Vec<u8>> {
+    compcol::vec::compress_to_vec::<compcol::brotli::Brotli>(plain)
+        .map_err(|e| crate::Error::Io(std::io::Error::other(format!("brotli encode failed: {e}"))))
+}
+
+#[cfg(not(feature = "brotli"))]
+fn compress_brotli(_plain: &[u8]) -> Result<Vec<u8>> {
+    Err(disabled(Algo::Brotli))
+}
+
+#[cfg(feature = "brotli")]
+fn make_writer_brotli<'a, W: std::io::Write + 'a>(w: W) -> Result<Box<dyn std::io::Write + 'a>> {
+    use compcol::Algorithm;
+    Ok(Box::new(compcol::io::EncoderWriter::new(
+        w,
+        compcol::brotli::Brotli::encoder(),
+    )))
+}
+
+#[cfg(not(feature = "brotli"))]
+fn make_writer_brotli<'a, W: std::io::Write + 'a>(_w: W) -> Result<Box<dyn std::io::Write + 'a>> {
+    Err(disabled(Algo::Brotli))
+}
+
 // ====================== streaming adapters ======================
 
 mod stream;
+mod wrapper;
 
 // ====================== path helpers ======================
 
-/// Inspect `path`'s extension and the first 8 bytes of the file. Return
-/// the codec if either says compressed; `None` for a plain file.
+/// Decide whether the file at `path` is a compressed stream, and of which
+/// kind. Content decides first: the file's leading bytes are checked with
+/// [`detect_magic`] (looking past leading skippable frames). The name is
+/// consulted only for what content cannot settle — a format without a
+/// reliable magic (`.br`, `.lzo`, an `.lzma` with unusual properties) —
+/// or when `path` does not exist yet (an output name). A file whose
+/// extension names a magic-bearing codec but whose content lacks that
+/// magic is reported as plain (`None`).
 pub fn detect_path(path: &std::path::Path) -> Result<Option<Algo>> {
-    if let Some(algo) = Algo::from_extension(path) {
-        return Ok(Some(algo));
+    if !path.exists() {
+        return Ok(Algo::from_extension(path));
     }
-    // No extension hint — sniff the magic bytes.
     // A directory (a `.sparsebundle`, say) is never a compressed stream.
-    if !path.exists() || path.is_dir() {
+    if path.is_dir() {
         return Ok(None);
     }
     let mut f = std::fs::File::open(path)?;
-    let mut head = [0u8; 8];
-    use std::io::Read;
-    let n = f.read(&mut head)?;
-    Ok(detect_magic(&head[..n]))
+    if let Some(algo) = detect_file(&mut f)? {
+        return Ok(Some(algo));
+    }
+    Ok(Algo::from_extension(path).filter(|a| !a.has_magic()))
 }
 
-/// Decompress `src` fully into memory. Callers (e.g.
-/// [`crate::block::open_image_maybe_compressed`]) wrap the returned bytes in
-/// a [`crate::block::MemoryBackend`] to expose a compressed image as a
-/// random-access `BlockDevice` — no host temp file, so it works in wasm too.
+impl Algo {
+    /// True when streams of this algorithm start with a magic number
+    /// [`detect_magic`] can rely on, so its absence rules the format out.
+    fn has_magic(self) -> bool {
+        matches!(
+            self,
+            Self::Gzip
+                | Self::Xz
+                | Self::Lz4
+                | Self::Zstd
+                | Self::Bzip2
+                | Self::Lzip
+                | Self::Compress
+        )
+    }
+}
+
+/// [`detect_magic`] over a file, following leading skippable frames
+/// (shared by zstd and LZ4) to the frame that tells the two apart.
+fn detect_file(f: &mut std::fs::File) -> Result<Option<Algo>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut offset = 0u64;
+    // Far more leading skippable frames than any tool writes.
+    for _ in 0..64 {
+        let mut head = [0u8; DETECT_PREFIX_LEN];
+        let mut n = 0;
+        while let Some(room) = head.get_mut(n..)
+            && !room.is_empty()
+        {
+            match f.read(room) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let head = head.get(..n).unwrap_or_default();
+        let [0x50..=0x5F, 0x2A, 0x4D, 0x18, a, b, c, d, ..] = head else {
+            return Ok(
+                detect_magic(head).filter(|a| offset == 0 || matches!(a, Algo::Zstd | Algo::Lz4))
+            );
+        };
+        let size = u64::from(u32::from_le_bytes([*a, *b, *c, *d]));
+        offset = match offset.checked_add(8 + size) {
+            Some(o) => o,
+            None => return Ok(None),
+        };
+        f.seek(SeekFrom::Start(offset))?;
+    }
+    Ok(None)
+}
+
+/// Output cap of the decompress-to-memory entry points that take none:
+/// [`decompress_to_memory`] and the `open_image_maybe_compressed*`
+/// functions of [`crate::block`]. A caller opening untrusted input should
+/// pass its own, much smaller, limit to [`decompress_to_memory_limited`].
+pub const DEFAULT_DECOMPRESS_LIMIT: u64 = 16 << 30;
+
+/// Decompress `src` fully into memory, up to [`DEFAULT_DECOMPRESS_LIMIT`]
+/// bytes. Callers (e.g. [`crate::block::open_image_maybe_compressed`])
+/// wrap the returned bytes in a [`crate::block::MemoryBackend`] to expose
+/// a compressed image as a random-access `BlockDevice` — no host temp
+/// file, so it works in wasm too.
 ///
 /// The result is the **decompressed** size, held in RAM. For a compressed
 /// *archive* (tar/…) prefer [`make_reader`] and stream it; use this only when
 /// random access to the whole image is genuinely required.
 pub fn decompress_to_memory(src: &std::path::Path, algo: Algo) -> Result<Vec<u8>> {
-    let f = std::fs::File::open(src)?;
-    let mut reader = make_reader(algo, std::io::BufReader::new(f))?;
-    let mut out = Vec::new();
-    reader.read_to_end(&mut out)?;
+    decompress_to_memory_limited(src, algo, DEFAULT_DECOMPRESS_LIMIT)
+}
+
+/// [`decompress_to_memory`] with an explicit output limit: a stream that
+/// decodes to more than `max_out` bytes fails with
+/// [`crate::Error::InvalidImage`] as soon as the limit is crossed, having
+/// allocated at most about `max_out` bytes — a decompression bomb costs
+/// its limit, not the machine's memory.
+pub fn decompress_to_memory_limited(
+    src: &std::path::Path,
+    algo: Algo,
+    max_out: u64,
+) -> Result<Vec<u8>> {
+    decompress_reader_limited(std::fs::File::open(src)?, algo, max_out)
+}
+
+/// Decompress a whole compressed stream from any reader into memory, with
+/// the output capped at `max_out` bytes (see
+/// [`decompress_to_memory_limited`]). Every member / stream / frame of a
+/// concatenation is decoded — gzip members, xz streams, bzip2 streams,
+/// zstd and LZ4 frames (skippable ones skipped), LZ4 legacy streams, lzip
+/// members — and bytes after the last complete one are ignored, as the
+/// reference tools do for padded files. The reader needs no buffering of
+/// its own.
+pub fn decompress_reader_limited<R: std::io::Read>(
+    reader: R,
+    algo: Algo,
+    max_out: u64,
+) -> Result<Vec<u8>> {
+    read_limited(algo, wrapper::reader(algo, reader)?, max_out)
+}
+
+/// Drain `reader` into a `Vec`, failing once more than `max_out` bytes
+/// have come out. The `Vec` grows with the output, never ahead of it by
+/// more than its own doubling.
+fn read_limited(algo: Algo, mut reader: impl std::io::Read, max_out: u64) -> Result<Vec<u8>> {
+    use std::io::ErrorKind;
+    const WINDOW: usize = 64 * 1024;
+    let cap = usize::try_from(max_out).unwrap_or(usize::MAX);
+    // One byte past the cap is enough to see an overrun.
+    let window = cap.saturating_add(1).min(WINDOW);
+    let over = || {
+        crate::Error::InvalidImage(format!(
+            "{} stream decompresses to more than the {max_out}-byte limit",
+            algo.name()
+        ))
+    };
+    let mut out: Vec<u8> = Vec::new();
+    let mut len = 0usize;
+    loop {
+        let want = len.checked_add(window).ok_or_else(over)?;
+        if out.len() < want {
+            out.resize(want, 0);
+        }
+        let Some(dst) = out.get_mut(len..) else {
+            return Err(over());
+        };
+        match reader.read(dst) {
+            Ok(0) => break,
+            Ok(n) => {
+                len = len.saturating_add(n);
+                if len > cap {
+                    return Err(over());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof) => {
+                return Err(crate::Error::InvalidImage(format!(
+                    "{} decode failed: {e}",
+                    algo.name()
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    out.truncate(len);
     Ok(out)
 }
 
@@ -1028,7 +1352,24 @@ mod tests {
         assert_eq!(detect_magic(b"\xfd7zXZ\x00").unwrap(), Algo::Xz);
         assert_eq!(detect_magic(b"\x28\xb5\x2f\xfd_").unwrap(), Algo::Zstd);
         assert_eq!(detect_magic(b"\x04\x22\x4d\x18_").unwrap(), Algo::Lz4);
-        assert_eq!(detect_magic(b"\x5d\x00\x00\x80").unwrap(), Algo::Lzma);
+        assert_eq!(
+            detect_magic(b"\x5d\x00\x00\x80\x00\xff\xff\xff\xff\xff\xff\xff\xff\x00").unwrap(),
+            Algo::Lzma
+        );
+        // Too short to tell an `.lzma` header from arbitrary data.
+        assert!(detect_magic(b"\x5d\x00\x00\x80").is_none());
+        assert_eq!(detect_magic(b"\x02\x21\x4c\x18").unwrap(), Algo::Lz4);
+        assert_eq!(detect_magic(b"\x1f\x9d\x90").unwrap(), Algo::Compress);
+        assert_eq!(detect_magic(b"LZIP\x01\x0c").unwrap(), Algo::Lzip);
+        // Skippable frames lead into either zstd or LZ4.
+        assert_eq!(
+            detect_magic(b"\x50\x2a\x4d\x18\x01\x00\x00\x00X\x28\xb5\x2f\xfd").unwrap(),
+            Algo::Zstd
+        );
+        assert_eq!(
+            detect_magic(b"\x5f\x2a\x4d\x18\x00\x00\x00\x00\x04\x22\x4d\x18").unwrap(),
+            Algo::Lz4
+        );
         assert!(detect_magic(b"plain").is_none());
     }
 

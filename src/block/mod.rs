@@ -297,13 +297,142 @@ mod host {
         path: &Path,
         password: Option<&str>,
     ) -> crate::Result<Box<dyn BlockDevice>> {
-        match crate::compression::detect_path(path)? {
-            Some(algo) => {
-                let bytes = crate::compression::decompress_to_memory(path, algo)?;
-                open_memory_maybe_luks(MemoryBackend::from_bytes(bytes), path, password)
+        let mut opts = CompressedOpenOpts::new();
+        opts.password = password;
+        open_image_maybe_compressed_with(path, opts)
+    }
+
+    /// Options for [`open_image_maybe_compressed_with`].
+    #[derive(Clone, Copy)]
+    #[non_exhaustive]
+    pub struct CompressedOpenOpts<'a> {
+        /// The codec the file is wrapped in. `None` (the default) detects
+        /// it: by magic first, by file name for the formats without one
+        /// (see [`crate::compression::detect_path`]). Brotli has no
+        /// magic, so a brotli stream not named `.br` needs this.
+        pub algo: Option<crate::compression::Algo>,
+        /// Most bytes the stream may decompress to; a larger one fails
+        /// with [`crate::Error::InvalidImage`] instead of exhausting
+        /// memory. Defaults to
+        /// [`crate::compression::DEFAULT_DECOMPRESS_LIMIT`]; pass a
+        /// tighter bound for untrusted input.
+        pub max_decompressed: u64,
+        /// Passphrase for an encrypted container (LUKS, qcow2).
+        pub password: Option<&'a str>,
+        /// Open an *uncompressed* path read-only. A compressed one is
+        /// decompressed into a throwaway in-memory copy either way.
+        pub read_only: bool,
+    }
+
+    impl Default for CompressedOpenOpts<'_> {
+        fn default() -> Self {
+            Self {
+                algo: None,
+                max_decompressed: crate::compression::DEFAULT_DECOMPRESS_LIMIT,
+                password: None,
+                read_only: false,
             }
-            None => open_image_with_password(path, password),
         }
+    }
+
+    impl<'a> CompressedOpenOpts<'a> {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Decode with `algo` instead of detecting the codec.
+        pub fn algo(mut self, algo: crate::compression::Algo) -> Self {
+            self.algo = Some(algo);
+            self
+        }
+
+        /// Cap the decompressed size at `bytes`.
+        pub fn max_decompressed(mut self, bytes: u64) -> Self {
+            self.max_decompressed = bytes;
+            self
+        }
+
+        pub fn password(mut self, password: &'a str) -> Self {
+            self.password = Some(password);
+            self
+        }
+
+        pub fn read_only(mut self, read_only: bool) -> Self {
+            self.read_only = read_only;
+            self
+        }
+    }
+
+    /// [`open_image_maybe_compressed`] with an explicit codec and/or a
+    /// decompressed-size limit (see [`CompressedOpenOpts`]).
+    ///
+    /// A compressed file — gzip, xz, bzip2, zstd, LZ4 (frames and the
+    /// legacy format), `.lzma`, `.Z`, lzip, brotli, with every member /
+    /// stream / frame of a concatenation — is decompressed into memory and
+    /// the result opened with [`open_decompressed`], so a compressed
+    /// container (`disk.qcow2.gz`) yields its guest disk. Anything else is
+    /// opened as [`open_image`] / [`open_image_read_only`] would.
+    pub fn open_image_maybe_compressed_with(
+        path: &Path,
+        opts: CompressedOpenOpts<'_>,
+    ) -> crate::Result<Box<dyn BlockDevice>> {
+        let algo = match opts.algo {
+            Some(algo) => Some(algo),
+            None => crate::compression::detect_path(path)?,
+        };
+        match algo {
+            Some(algo) => {
+                let bytes = crate::compression::decompress_to_memory_limited(
+                    path,
+                    algo,
+                    opts.max_decompressed,
+                )?;
+                open_decompressed(bytes, path, opts.password)
+            }
+            None if opts.read_only => open_image_read_only_with_password(path, opts.password),
+            None => open_image_with_password(path, opts.password),
+        }
+    }
+
+    /// Open an image held in memory (typically just decompressed) as a
+    /// block device. The bytes are probed for the containers that open
+    /// from a device rather than a path — qcow2, VMDK, VDI, Parallels,
+    /// VHD, each when its feature is enabled — and for LUKS; anything
+    /// else is served as the raw bytes. `origin` only names the image in
+    /// error messages; `password` unlocks an encrypted qcow2 or LUKS
+    /// volume.
+    pub fn open_decompressed(
+        bytes: Vec<u8>,
+        origin: &Path,
+        password: Option<&str>,
+    ) -> crate::Result<Box<dyn BlockDevice>> {
+        #[allow(unused_mut)]
+        let mut mem = MemoryBackend::from_bytes(bytes);
+        #[cfg(feature = "qcow2")]
+        if matches!(super::qcow2::probe(&mut mem), Ok(true)) {
+            let mut opts = super::qcow2::Qcow2Options::new();
+            if let Some(password) = password {
+                opts = opts.password(password);
+            }
+            return Ok(Box::new(super::qcow2::open_with(Box::new(mem), opts)?));
+        }
+        #[cfg(feature = "vmdk")]
+        if matches!(super::vmdk::probe(&mut mem), Ok(true)) {
+            return Ok(Box::new(super::vmdk::open(Box::new(mem))?));
+        }
+        #[cfg(feature = "vdi")]
+        if matches!(super::vdi::probe(&mut mem), Ok(true)) {
+            return Ok(Box::new(super::vdi::open(Box::new(mem))?));
+        }
+        #[cfg(feature = "parallels")]
+        if matches!(super::parallels::probe(&mut mem), Ok(true)) {
+            return Ok(Box::new(super::parallels::open(Box::new(mem))?));
+        }
+        #[cfg(feature = "vhd")]
+        if matches!(super::vhd::probe(&mut mem), Ok(true)) {
+            return Ok(Box::new(super::vhd::open(Box::new(mem))?));
+        }
+        open_memory_maybe_luks(mem, origin, password)
     }
 
     /// The [`MemoryBackend`] counterpart of `open_maybe_luks`, for the
@@ -400,15 +529,9 @@ mod host {
         path: &Path,
         password: Option<&str>,
     ) -> crate::Result<Box<dyn BlockDevice>> {
-        match crate::compression::detect_path(path)? {
-            Some(algo) => {
-                let bytes = crate::compression::decompress_to_memory(path, algo)?;
-                // The decompressed copy is a throwaway, so an unlock over it
-                // is read-only in effect whatever we ask for.
-                open_memory_maybe_luks(MemoryBackend::from_bytes(bytes), path, password)
-            }
-            None => open_image_read_only_with_password(path, password),
-        }
+        let mut opts = CompressedOpenOpts::new().read_only(true);
+        opts.password = password;
+        open_image_maybe_compressed_with(path, opts)
     }
 
     /// Options for [`create_image`].
@@ -668,9 +791,10 @@ mod host {
 
 #[cfg(feature = "std")]
 pub use host::{
-    CreateOpts, EncryptOpts, create_image, is_qcow2_path, is_sparse_image_path, open_image,
-    open_image_maybe_compressed, open_image_maybe_compressed_read_only,
-    open_image_maybe_compressed_read_only_with_password, open_image_maybe_compressed_with_password,
+    CompressedOpenOpts, CreateOpts, EncryptOpts, create_image, is_qcow2_path, is_sparse_image_path,
+    open_decompressed, open_image, open_image_maybe_compressed,
+    open_image_maybe_compressed_read_only, open_image_maybe_compressed_read_only_with_password,
+    open_image_maybe_compressed_with, open_image_maybe_compressed_with_password,
     open_image_read_only, open_image_read_only_with_password, open_image_with_password,
 };
 
