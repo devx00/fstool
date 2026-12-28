@@ -193,6 +193,9 @@ pub enum FsKind {
     /// QNX image filesystem (IFS), read-only.
     #[cfg(feature = "qnx-ifs")]
     QnxIfs,
+    /// UFS1 / UFS2 (BSD FFS and its Solaris relatives), read-only.
+    #[cfg(feature = "ufs")]
+    Ufs,
 }
 
 /// The error for a format whose on-disk signature was recognised (or whose
@@ -261,6 +264,10 @@ static READERS: &[ReaderSpec] = &[
     reader!(Wim, "wim", true, wim::Wim),
     #[cfg(feature = "reiserfs")]
     reader!(Reiserfs, "reiserfs", true, reiserfs::Reiserfs),
+    // Its superblock may sit at byte 0, overlapping other superblocks'
+    // areas, so it yields to every format with a firmer signature.
+    #[cfg(feature = "ufs")]
+    reader!(Ufs, "ufs", false, ufs::Ufs),
     // Two-byte magic at the ext superblock's offset: probed after ext.
     #[cfg(feature = "minix")]
     reader!(Minix, "minix", false, minix::Minix),

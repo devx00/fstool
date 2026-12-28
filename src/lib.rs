@@ -70,6 +70,7 @@ compile_error!(
         feature = "spiffs",
         feature = "reiserfs",
         feature = "qnx-ifs",
+        feature = "ufs",
         feature = "affs",
         feature = "apfs",
         feature = "archive",

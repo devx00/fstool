@@ -171,6 +171,7 @@ filesystems = [
     "spiffs",
     "reiserfs",
     "qnx-ifs",
+    "ufs",
     "affs",
     "apfs",
     "archive",
