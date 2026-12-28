@@ -183,6 +183,7 @@ filesystems = [
     "trx",
     "nilfs2",
     "jffs2",
+    "ubifs",
     "affs",
     "apfs",
     "archive",
@@ -326,7 +327,7 @@ qnx6 = ["std"]
 qnx-ifs = ["std", "dep:purecrypto"]
 qnx-efs = ["std", "qnx-ifs"]
 qnx-etfs = ["std"]
-ubifs = ["std"]
+ubifs = ["std", "fscrypt", "ubi", "dep:purecrypto"]
 jffs2 = ["std"]
 romfs = ["std"]
 wim = ["std", "dep:purecrypto", "dep:compcol", "compcol/xpress_huffman"]

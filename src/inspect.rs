@@ -229,6 +229,9 @@ pub enum FsKind {
     /// JFFS2 flash image, read-only.
     #[cfg(feature = "jffs2")]
     Jffs2,
+    /// UBIFS, bare or inside a UBI image; read-only.
+    #[cfg(feature = "ubifs")]
+    Ubifs,
 }
 
 /// The error for a format whose on-disk signature was recognised (or whose
@@ -307,6 +310,17 @@ static READERS: &[ReaderSpec] = &[
     reader!(Uboot, "uboot", true, uboot::Uboot),
     #[cfg(feature = "trx")]
     reader!(Trx, "trx", true, trx::Trx),
+    #[cfg(feature = "ubifs")]
+    reader!(Ubifs, "ubifs", true, ubifs::Ubifs),
+    // A whole UBI image: the reader opens its first UBIFS volume.
+    #[cfg(feature = "ubifs")]
+    ReaderSpec {
+        kind: FsKind::Ubifs,
+        name: "ubifs",
+        early: true,
+        probe: crate::block::ubi::probe,
+        open: |dev| Ok(Box::new(crate::fs::ubifs::Ubifs::open(dev)?)),
+    },
     // Its superblock may sit at byte 0, overlapping other superblocks'
     // areas, so it yields to every format with a firmer signature.
     #[cfg(feature = "ufs")]

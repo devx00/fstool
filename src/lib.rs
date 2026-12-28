@@ -82,6 +82,7 @@ compile_error!(
         feature = "trx",
         feature = "nilfs2",
         feature = "jffs2",
+        feature = "ubifs",
         feature = "affs",
         feature = "apfs",
         feature = "archive",
