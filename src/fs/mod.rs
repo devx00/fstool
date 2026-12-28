@@ -32,6 +32,9 @@ pub use placement::{FileExtent, FreeSpaceStats, LayoutSummary, Placement};
 mod straighten;
 pub use straighten::{StraightenOpts, StraightenReport, StraightenStatus};
 
+#[cfg(feature = "std")]
+#[macro_use]
+mod readonly;
 #[cfg(all(feature = "alloc", feature = "affs"))]
 pub mod affs;
 #[cfg(all(feature = "alloc", feature = "apfs"))]
@@ -45,11 +48,6 @@ pub mod devnum;
 #[cfg(feature = "alloc")]
 pub(crate) mod dir_batch;
 // Another backend that works with or without a heap.
-#[cfg(feature = "exfat")]
-pub mod exfat;
-#[cfg(feature = "std")]
-#[macro_use]
-mod readonly;
 #[cfg(feature = "android-boot")]
 pub mod android_boot;
 #[cfg(feature = "android-payload")]
@@ -58,6 +56,8 @@ pub mod android_payload;
 pub mod btrfs;
 #[cfg(feature = "erofs")]
 pub mod erofs;
+#[cfg(feature = "exfat")]
+pub mod exfat;
 #[cfg(all(feature = "alloc", feature = "ext"))]
 pub mod ext;
 #[cfg(all(feature = "alloc", feature = "f2fs"))]

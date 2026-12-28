@@ -232,6 +232,15 @@ pub enum FsKind {
     /// UBIFS, bare or inside a UBI image; read-only.
     #[cfg(feature = "ubifs")]
     Ubifs,
+    /// RPM package, read-only.
+    #[cfg(feature = "rpm")]
+    Rpm,
+    /// Debian package, read-only.
+    #[cfg(feature = "deb")]
+    Deb,
+    /// xar archive (including macOS flat packages), read-only.
+    #[cfg(feature = "xar")]
+    Xar,
 }
 
 /// The error for a format whose on-disk signature was recognised (or whose
@@ -281,19 +290,29 @@ struct ReaderSpec {
 /// `probe` and the type `$ty` with an `open`.
 #[allow(unused_macros)]
 macro_rules! reader {
-    ($variant:ident, $name:literal, $early:literal, $m:ident :: $ty:ident) => {
+    ($variant:ident, $name:literal, $early:literal, $($m:ident)::+ => $ty:ident) => {
         ReaderSpec {
             kind: FsKind::$variant,
             name: $name,
             early: $early,
-            probe: crate::fs::$m::probe,
-            open: |dev| Ok(Box::new(crate::fs::$m::$ty::open(dev)?)),
+            probe: crate::fs::$($m)::+::probe,
+            open: |dev| Ok(Box::new(crate::fs::$($m)::+::$ty::open(dev)?)),
         }
+    };
+    ($variant:ident, $name:literal, $early:literal, $m:ident :: $ty:ident) => {
+        reader!($variant, $name, $early, $m => $ty)
     };
 }
 
 /// Probed in order within each `early` class.
 static READERS: &[ReaderSpec] = &[
+    #[cfg(feature = "rpm")]
+    reader!(Rpm, "rpm", true, archive::rpm => Rpm),
+    // A `.deb` is an `ar` archive: it must be claimed before plain `ar`.
+    #[cfg(feature = "deb")]
+    reader!(Deb, "deb", true, archive::deb => Deb),
+    #[cfg(feature = "xar")]
+    reader!(Xar, "xar", true, archive::xar => Xar),
     #[cfg(feature = "romfs")]
     reader!(Romfs, "romfs", true, romfs::Romfs),
     #[cfg(feature = "wim")]

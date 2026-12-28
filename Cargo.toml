@@ -336,10 +336,10 @@ uboot = ["std", "dep:purecrypto"]
 uboot-sig = ["uboot", "purecrypto/rsa", "purecrypto/ec", "purecrypto/der"]
 trx = ["std"]
 android-boot = ["std"]
-android-payload = ["std"]
-rpm = ["archive"]
-deb = ["archive"]
-xar = ["archive"]
+android-payload = ["std", "dep:purecrypto"]
+rpm = ["archive", "dep:purecrypto"]
+deb = ["archive", "tar"]
+xar = ["archive", "xml", "gzip", "dep:purecrypto"]
 
 # ---------------------------------------------------------------------
 # Disk-image containers — the `BlockDevice` layers between a host file
