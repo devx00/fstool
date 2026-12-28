@@ -167,6 +167,7 @@ filesystems = [
     "erofs",
     "romfs",
     "wim",
+    "minix",
     "affs",
     "apfs",
     "archive",

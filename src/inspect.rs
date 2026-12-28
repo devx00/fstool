@@ -181,6 +181,9 @@ pub enum FsKind {
     /// Windows Imaging (WIM / ESD), read-only.
     #[cfg(feature = "wim")]
     Wim,
+    /// Minix v1–v3, read-only.
+    #[cfg(feature = "minix")]
+    Minix,
 }
 
 /// The error for a format whose on-disk signature was recognised (or whose
@@ -247,6 +250,9 @@ static READERS: &[ReaderSpec] = &[
     reader!(Romfs, "romfs", true, romfs::Romfs),
     #[cfg(feature = "wim")]
     reader!(Wim, "wim", true, wim::Wim),
+    // Two-byte magic at the ext superblock's offset: probed after ext.
+    #[cfg(feature = "minix")]
+    reader!(Minix, "minix", false, minix::Minix),
 ];
 
 fn probe_readers(dev: &mut dyn BlockDevice, early: bool) -> Result<Option<FsKind>> {

@@ -66,6 +66,7 @@ compile_error!(
         feature = "erofs",
         feature = "romfs",
         feature = "wim",
+        feature = "minix",
         feature = "affs",
         feature = "apfs",
         feature = "archive",
