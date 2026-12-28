@@ -187,6 +187,12 @@ pub enum FsKind {
     /// SPIFFS flash image, read-only.
     #[cfg(feature = "spiffs")]
     Spiffs,
+    /// ReiserFS v3, read-only.
+    #[cfg(feature = "reiserfs")]
+    Reiserfs,
+    /// QNX image filesystem (IFS), read-only.
+    #[cfg(feature = "qnx-ifs")]
+    QnxIfs,
 }
 
 /// The error for a format whose on-disk signature was recognised (or whose
@@ -253,12 +259,17 @@ static READERS: &[ReaderSpec] = &[
     reader!(Romfs, "romfs", true, romfs::Romfs),
     #[cfg(feature = "wim")]
     reader!(Wim, "wim", true, wim::Wim),
+    #[cfg(feature = "reiserfs")]
+    reader!(Reiserfs, "reiserfs", true, reiserfs::Reiserfs),
     // Two-byte magic at the ext superblock's offset: probed after ext.
     #[cfg(feature = "minix")]
     reader!(Minix, "minix", false, minix::Minix),
     // No magic at a fixed offset: recognised by table consistency.
     #[cfg(feature = "spiffs")]
     reader!(Spiffs, "spiffs", false, spiffs::Spiffs),
+    // Signature found by a bounded scan, since a boot prefix may precede it.
+    #[cfg(feature = "qnx-ifs")]
+    reader!(QnxIfs, "qnx-ifs", false, qnx_ifs::QnxIfs),
 ];
 
 fn probe_readers(dev: &mut dyn BlockDevice, early: bool) -> Result<Option<FsKind>> {

@@ -68,6 +68,8 @@ compile_error!(
         feature = "wim",
         feature = "minix",
         feature = "spiffs",
+        feature = "reiserfs",
+        feature = "qnx-ifs",
         feature = "affs",
         feature = "apfs",
         feature = "archive",
