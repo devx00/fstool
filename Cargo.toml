@@ -176,6 +176,8 @@ filesystems = [
     "jfs",
     "qnx-efs",
     "qnx-etfs",
+    "qnx4",
+    "qnx6",
     "affs",
     "apfs",
     "archive",

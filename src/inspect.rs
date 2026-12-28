@@ -208,6 +208,12 @@ pub enum FsKind {
     /// QNX embedded transaction filesystem (ETFS), read-only.
     #[cfg(feature = "qnx-etfs")]
     QnxEtfs,
+    /// QNX4 filesystem, read-only.
+    #[cfg(feature = "qnx4")]
+    Qnx4,
+    /// QNX6 (Power-Safe) filesystem, read-only.
+    #[cfg(feature = "qnx6")]
+    Qnx6,
 }
 
 /// The error for a format whose on-disk signature was recognised (or whose
@@ -280,6 +286,8 @@ static READERS: &[ReaderSpec] = &[
     reader!(Zfs, "zfs", true, zfs::Zfs),
     #[cfg(feature = "jfs")]
     reader!(Jfs, "jfs", true, jfs::Jfs),
+    #[cfg(feature = "qnx6")]
+    reader!(Qnx6, "qnx6", true, qnx6::Qnx6),
     // Its superblock may sit at byte 0, overlapping other superblocks'
     // areas, so it yields to every format with a firmer signature.
     #[cfg(feature = "ufs")]
@@ -298,6 +306,9 @@ static READERS: &[ReaderSpec] = &[
     // No magic: recognised by geometry and a file-table record.
     #[cfg(feature = "qnx-etfs")]
     reader!(QnxEtfs, "qnx-etfs", false, qnx_etfs::QnxEtfs),
+    // No magic: recognised by the shape of its root directory entry.
+    #[cfg(feature = "qnx4")]
+    reader!(Qnx4, "qnx4", false, qnx4::Qnx4),
 ];
 
 fn probe_readers(dev: &mut dyn BlockDevice, early: bool) -> Result<Option<FsKind>> {

@@ -75,6 +75,8 @@ compile_error!(
         feature = "jfs",
         feature = "qnx-efs",
         feature = "qnx-etfs",
+        feature = "qnx4",
+        feature = "qnx6",
         feature = "affs",
         feature = "apfs",
         feature = "archive",
