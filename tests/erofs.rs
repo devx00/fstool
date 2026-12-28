@@ -1,4 +1,18 @@
 #![cfg(feature = "erofs")]
+//! EROFS reader tests.
+//!
+//! `erofs_plain.img` comes from erofs-utils 1.8.10 (docs/erofs.md). All
+//! other fixtures are written by `tests/erofs_mkfixtures.sh`: `mkfs.erofs`
+//! of erofs-utils 1.9.4, built from source in a `debian:trixie-slim`
+//! container with lz4 1.10, liblzma 5.8, zlib 1.3 and libzstd 1.5.7, over
+//! one source tree created there (the `mixed` image is written by the
+//! distribution's erofs-utils 1.8.6, because 1.9.4 crashes on a
+//! compress-hints file that names an algorithm). The exact command line of
+//! every image is in that script; `lz4_head2` is the only hand-edited one.
+//!
+//! The packs are zstd-compressed, so the `variants` module additionally
+//! needs the `zstd` feature; its LZMA, DEFLATE and Zstandard images also
+//! need `lzma` and `gzip`.
 
 use fstool::block::MemoryBackend;
 use fstool::fs::EntryKind;
@@ -86,8 +100,18 @@ fn rejects_corrupt_sizes_offsets_and_unsupported_layouts() {
     let mut bytes = unchecked();
     bytes[1152 + 8..1152 + 12].copy_from_slice(&4000u32.to_le_bytes());
     assert!(Erofs::open(&mut MemoryBackend::from_bytes(bytes)).is_err());
+    // A flat inode relabelled as compressed has no cluster index.
     let mut bytes = unchecked();
     bytes[40 * 32] = 2; // compressed layout
+    let mut dev = MemoryBackend::from_bytes(bytes);
+    let fs = Erofs::open(&mut dev).unwrap();
+    assert!(
+        fs.open_file_reader(&mut dev, "alias")
+            .and_then(|mut r| Ok(r.read_to_end(&mut Vec::new())?))
+            .is_err()
+    );
+    let mut bytes = unchecked();
+    bytes[40 * 32] = 5 << 1; // reserved layout
     let mut dev = MemoryBackend::from_bytes(bytes);
     let fs = Erofs::open(&mut dev).unwrap();
     assert!(matches!(
@@ -155,5 +179,731 @@ fn mkfs_extended_and_compact_multiblock_reads() {
         got.clear();
         r.read_to_end(&mut got).unwrap();
         assert_eq!(got, body);
+    }
+}
+
+/// A hand-built 4 KiB-block image holding one compressed file `/f`: a
+/// superblock, a root directory at NID 0 and the file's compact inode at
+/// NID 4, followed by `index` (map header and cluster index). `data` is
+/// placed at byte offsets of the image. Used for the index forms that
+/// `mkfs.erofs` 1.9.4 does not write.
+fn synthetic(size: u32, index: &[u8], data: &[(usize, &[u8])]) -> Vec<u8> {
+    let mut img = vec![0u8; 8 * 4096];
+    let put = |img: &mut [u8], at: usize, bytes: &[u8]| {
+        img[at..at + bytes.len()].copy_from_slice(bytes);
+    };
+    put(&mut img, 1024, &0xe0f5_e1e2u32.to_le_bytes());
+    img[1024 + 12] = 12; // block size bits; root NID stays 0
+    put(&mut img, 1024 + 16, &2u64.to_le_bytes()); // inodes
+    put(&mut img, 1024 + 36, &8u32.to_le_bytes()); // blocks
+    put(&mut img, 1024 + 40, &1u32.to_le_bytes()); // metadata block
+    put(&mut img, 1024 + 80, &0x81u32.to_le_bytes()); // 0padding, 48bit
+    // Root: compact inode, inline layout, three entries.
+    let root = 4096;
+    put(&mut img, root, &(2u16 << 1).to_le_bytes());
+    put(&mut img, root + 4, &0o040755u16.to_le_bytes());
+    put(&mut img, root + 6, &2u16.to_le_bytes());
+    put(&mut img, root + 8, &40u32.to_le_bytes());
+    put(&mut img, root + 20, &1u32.to_le_bytes());
+    for (i, (nid, nameoff, kind)) in [(0u64, 36u16, 2u8), (0, 37, 2), (4, 39, 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let at = root + 32 + 12 * i;
+        put(&mut img, at, &nid.to_le_bytes());
+        put(&mut img, at + 8, &nameoff.to_le_bytes());
+        img[at + 10] = kind;
+    }
+    put(&mut img, root + 32 + 36, b"...f");
+    // The file: compact inode with a full ("legacy") layout.
+    let file = 4096 + 4 * 32;
+    put(&mut img, file, &(1u16 << 1).to_le_bytes());
+    put(&mut img, file + 4, &0o100644u16.to_le_bytes());
+    put(&mut img, file + 6, &1u16.to_le_bytes());
+    put(&mut img, file + 8, &size.to_le_bytes());
+    put(&mut img, file + 20, &2u32.to_le_bytes());
+    put(&mut img, file + 32, index);
+    for (at, bytes) in data {
+        put(&mut img, *at, bytes);
+    }
+    img
+}
+
+fn read_synthetic(img: Vec<u8>) -> Vec<u8> {
+    let mut dev = MemoryBackend::from_bytes(img);
+    let fs = Erofs::open(&mut dev).unwrap();
+    let mut r = fs.open_file_reader(&mut dev, "/f").unwrap();
+    let mut all = Vec::new();
+    r.read_to_end(&mut all).unwrap();
+    // Every extent again on its own, last first.
+    for start in (0..all.len()).step_by(997).rev() {
+        let mut part = vec![0; (all.len() - start).min(1500)];
+        r.seek(SeekFrom::Start(start as u64)).unwrap();
+        r.read_exact(&mut part).unwrap();
+        assert_eq!(part, all[start..start + part.len()], "at {start}");
+    }
+    all
+}
+
+// LZ4 blocks written by the reference lz4 1.10.0: "abc" * 20 + "xyz12345",
+// and 300 zero bytes.
+const LZ4_ABC: [u8; 16] = [
+    0x3f, 0x61, 0x62, 0x63, 0x03, 0x00, 0x26, 0x80, 0x78, 0x79, 0x7a, 0x31, 0x32, 0x33, 0x34, 0x35,
+];
+const LZ4_ZEROS: [u8; 12] = [
+    0x1f, 0x00, 0x01, 0x00, 0xff, 0x14, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+fn abc() -> Vec<u8> {
+    [b"abc".repeat(20), b"xyz12345".to_vec()].concat()
+}
+
+fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8 ^ seed).collect()
+}
+
+#[test]
+fn hand_built_32_byte_extent_records() {
+    // (logical start, physical byte address, length | flags)
+    const LZ4: u32 = 1 << 28;
+    const PARTIAL: u32 = 1 << 27;
+    let extents: [(u64, u64, u32); 6] = [
+        (0, 8192 + 5, 16 | LZ4),                // LZ4 at an unaligned address
+        (68, 0, 0),                             // hole
+        (5000, 8192 + 100, 12 | LZ4 | PARTIAL), // 200 of the 300 bytes it decodes to
+        (5200, 8192 + 200, 500),                // plain, unaligned: shifted
+        (5700, 3 * 4096, 4096),                 // plain block: interlaced
+        (6700, 4 * 4096, 4096),                 // interlaced, wrapping in its block
+    ];
+    let mut index = vec![0; 32];
+    index[..4].copy_from_slice(&(extents.len() as u32).to_le_bytes());
+    // Extents, 32-byte records, interlaced plain pclusters.
+    index[4..6].copy_from_slice(&(0x01u16 | 3 << 1 | 0x10).to_le_bytes());
+    for (la, pa, plen) in extents {
+        index.extend_from_slice(&plen.to_le_bytes());
+        index.extend_from_slice(&pa.to_le_bytes());
+        index.extend_from_slice(&la.to_le_bytes());
+        index.extend_from_slice(&[0; 12]);
+    }
+    let (p, q, r) = (pattern(500, 1), pattern(1000, 2), pattern(4000, 3));
+    let mut block3 = vec![0xee; 4096];
+    block3[5700 - 4096..6700 - 4096].copy_from_slice(&q);
+    let mut block4 = vec![0xee; 4096];
+    block4[6700 - 4096..].copy_from_slice(&r[..1492]);
+    block4[..2508].copy_from_slice(&r[1492..]);
+    let img = synthetic(
+        10_700,
+        &index,
+        &[
+            (8192 + 5, &LZ4_ABC),
+            (8192 + 100, &LZ4_ZEROS),
+            (8192 + 200, &p),
+            (3 * 4096, &block3),
+            (4 * 4096, &block4),
+        ],
+    );
+    let want = [abc(), vec![0; 5200 - 68], p, q, r].concat();
+    assert!(read_synthetic(img.clone()) == want);
+    // An extent stretched over its neighbours no longer decodes.
+    let mut bad = img;
+    let first = 4096 + 4 * 32 + 32 + 32;
+    bad[first + 32 + 12..first + 32 + 16].copy_from_slice(&9000u32.to_le_bytes());
+    let mut dev = MemoryBackend::from_bytes(bad);
+    let fs = Erofs::open(&mut dev).unwrap();
+    let mut r = fs.open_file_reader(&mut dev, "/f").unwrap();
+    r.seek(SeekFrom::Start(100)).unwrap();
+    assert!(r.read(&mut [0; 16]).is_err());
+}
+
+#[test]
+fn hand_built_8_byte_extent_records() {
+    // One (length | flags, 32-bit address) record per 4 KiB cluster.
+    let mut index = vec![0; 8];
+    index[4..6].copy_from_slice(&(0x01u16 | 1 << 1).to_le_bytes());
+    for (plen, pa) in [(4096u32, 8192u32), (0, 0), (16 | 1 << 28, 3 * 4096 + 9)] {
+        index.extend_from_slice(&plen.to_le_bytes());
+        index.extend_from_slice(&pa.to_le_bytes());
+    }
+    let p = pattern(4096, 5);
+    let img = synthetic(8192 + 68, &index, &[(8192, &p), (3 * 4096 + 9, &LZ4_ABC)]);
+    assert!(read_synthetic(img) == [p, vec![0; 4096], abc()].concat());
+}
+
+#[test]
+fn hand_built_full_index_with_a_hole_and_zero_padding() {
+    // Map header (LZ4, 4 KiB clusters), 8 reserved bytes, then one
+    // (advise, cluster offset, block address) record per cluster.
+    let mut index = vec![0; 16];
+    for (advise, blkaddr) in [(0u16, 2u32), (1 << 14, 0), (1, 3)] {
+        index.extend_from_slice(&advise.to_le_bytes());
+        index.extend_from_slice(&0u16.to_le_bytes());
+        index.extend_from_slice(&blkaddr.to_le_bytes());
+    }
+    let p = pattern(4096, 9);
+    // The compressed stream is right-aligned behind zero padding.
+    let img = synthetic(
+        8192 + 68,
+        &index,
+        &[(8192, &p), (4 * 4096 - LZ4_ABC.len(), &LZ4_ABC)],
+    );
+    assert!(read_synthetic(img.clone()) == [p, vec![0; 4096], abc()].concat());
+    // A cluster of nothing but padding has no stream.
+    let mut bad = img;
+    bad[3 * 4096..4 * 4096].fill(0);
+    let mut dev = MemoryBackend::from_bytes(bad);
+    let fs = Erofs::open(&mut dev).unwrap();
+    let mut r = fs.open_file_reader(&mut dev, "/f").unwrap();
+    r.seek(SeekFrom::Start(8192)).unwrap();
+    assert!(r.read(&mut [0; 16]).is_err());
+}
+
+/// Images of one source tree in every layout `mkfs.erofs` writes.
+#[cfg(feature = "zstd")]
+mod variants {
+    use fstool::block::MemoryBackend;
+    use fstool::compression::{Algo, decompress};
+    use fstool::fs::erofs::{Erofs, OpenOptions};
+    use fstool::fs::{EntryKind, Filesystem};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::{Read, Seek, SeekFrom};
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    const TREE: &[u8] = include_bytes!("erofs_tree.bin.zst");
+    const LZ4: &[u8] = include_bytes!("erofs_lz4.pack.zst");
+    #[cfg(all(feature = "lzma", feature = "gzip"))]
+    const CODECS: &[u8] = include_bytes!("erofs_codecs.pack.zst");
+    const UNCOMPRESSED: &[u8] = include_bytes!("erofs_plain.pack.zst");
+
+    // Superblock `feature_incompat` bits.
+    const ZERO_PADDING: u32 = 0x01;
+    const COMPR_CFGS: u32 = 0x02;
+    const CHUNKED: u32 = 0x04;
+    const DEVICE_TABLE: u32 = 0x08;
+    const ZTAILPACKING: u32 = 0x10;
+    const FRAGMENTS: u32 = 0x20;
+    const XATTR_PREFIXES: u32 = 0x40;
+    const BIT48: u32 = 0x80;
+    const METABOX: u32 = 0x100;
+
+    struct Cursor<'a>(&'a [u8]);
+
+    impl<'a> Cursor<'a> {
+        fn take(&mut self, n: usize) -> &'a [u8] {
+            let (head, rest) = self.0.split_at(n);
+            self.0 = rest;
+            head
+        }
+        fn u16(&mut self) -> usize {
+            usize::from(u16::from_le_bytes(self.take(2).try_into().unwrap()))
+        }
+        fn u32(&mut self) -> u32 {
+            u32::from_le_bytes(self.take(4).try_into().unwrap())
+        }
+        fn u64(&mut self) -> u64 {
+            u64::from_le_bytes(self.take(8).try_into().unwrap())
+        }
+        fn str(&mut self, n: usize) -> String {
+            String::from_utf8(self.take(n).to_vec()).unwrap()
+        }
+    }
+
+    /// One path of the source tree, as recorded when it was created.
+    struct Entry {
+        path: String,
+        kind: EntryKind,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        mtime: u64,
+        nlink: u32,
+        dev: (u32, u32),
+        xattrs: Vec<(String, Vec<u8>)>,
+        /// File content or symbolic link target.
+        data: Vec<u8>,
+    }
+
+    /// `EROFSTR1`, u32 count, then per path: u16 length + path, a type
+    /// letter, u32 mode, uid, gid, u64 mtime, u32 nlink, u32 major and
+    /// minor, u32 xattr count with (u16 + name, u32 + value) each, and
+    /// u64 length + content.
+    fn tree() -> &'static [Entry] {
+        static TREE_ENTRIES: OnceLock<Vec<Entry>> = OnceLock::new();
+        TREE_ENTRIES.get_or_init(|| {
+            let raw = decompress(Algo::Zstd, TREE, 16 << 20).unwrap();
+            let mut c = Cursor(&raw);
+            assert_eq!(c.take(8), b"EROFSTR1");
+            (0..c.u32())
+                .map(|_| {
+                    let n = c.u16();
+                    let path = c.str(n);
+                    let kind = match c.take(1)[0] {
+                        b'f' => EntryKind::Regular,
+                        b'd' => EntryKind::Dir,
+                        b'l' => EntryKind::Symlink,
+                        b'c' => EntryKind::Char,
+                        b'b' => EntryKind::Block,
+                        b'p' => EntryKind::Fifo,
+                        b's' => EntryKind::Socket,
+                        other => panic!("unknown type {other}"),
+                    };
+                    let (mode, uid, gid, mtime, nlink) =
+                        (c.u32() as u16, c.u32(), c.u32(), c.u64(), c.u32());
+                    let dev = (c.u32(), c.u32());
+                    let xattrs = (0..c.u32())
+                        .map(|_| {
+                            let n = c.u16();
+                            let name = c.str(n);
+                            let n = c.u32() as usize;
+                            (name, c.take(n).to_vec())
+                        })
+                        .collect();
+                    let n = c.u64() as usize;
+                    Entry {
+                        path,
+                        kind,
+                        mode,
+                        uid,
+                        gid,
+                        mtime,
+                        nlink,
+                        dev,
+                        xattrs,
+                        data: c.take(n).to_vec(),
+                    }
+                })
+                .collect()
+        })
+    }
+
+    /// `EROFSPK1`, then (u32 length + name, u64 length + bytes) records.
+    fn unpack(pack: &[u8]) -> BTreeMap<String, Vec<u8>> {
+        let raw = decompress(Algo::Zstd, pack, 64 << 20).unwrap();
+        let mut c = Cursor(&raw);
+        assert_eq!(c.take(8), b"EROFSPK1");
+        let mut files = BTreeMap::new();
+        while !c.0.is_empty() {
+            let n = c.u32() as usize;
+            let name = c.str(n);
+            let n = c.u64() as usize;
+            files.insert(name, c.take(n).to_vec());
+        }
+        files
+    }
+
+    fn incompat(image: &[u8]) -> u32 {
+        u32::from_le_bytes(image[1024 + 80..1024 + 84].try_into().unwrap())
+    }
+
+    fn open(image: &[u8], blob: Option<&[u8]>) -> (MemoryBackend, Erofs) {
+        let mut dev = MemoryBackend::from_bytes(image.to_vec());
+        let mut opts = OpenOptions::default();
+        if let Some(blob) = blob {
+            opts.extra_devices
+                .push(Box::new(MemoryBackend::from_bytes(blob.to_vec())));
+        }
+        let fs = Erofs::open_with(&mut dev, opts).unwrap();
+        (dev, fs)
+    }
+
+    /// Compare an image with the source tree: listings, attributes,
+    /// xattrs, link targets and every file byte, sequentially and at
+    /// scattered offsets.
+    fn compare(name: &str, image: &[u8], blob: Option<&[u8]>, block_size: u32, features: u32) {
+        assert_eq!(
+            incompat(image) & features,
+            features,
+            "{name}: the image lacks a feature the test is meant to cover"
+        );
+        let (mut dev, mut fs) = open(image, blob);
+        assert_eq!(fs.volume_name(), "fstool", "{name}");
+        assert_eq!(fs.uuid()[..4], [0x12, 0x34, 0x56, 0x78], "{name}");
+        assert_eq!(fs.block_size(), block_size, "{name}");
+        let stat = fs.statfs(&mut dev).unwrap();
+        assert_eq!(stat.block_size, block_size);
+        assert!(stat.blocks * u64::from(block_size) >= image.len() as u64);
+        assert_eq!(stat.inodes, fs.inode_count());
+        // The root joins the tree's paths, the hard-linked pair is one
+        // inode, and the packed and metabox inodes may be counted too.
+        let inodes = fs.inode_count() as usize;
+        assert!(
+            (tree().len()..=tree().len() + 2).contains(&inodes),
+            "{name}"
+        );
+
+        let mut children: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        children.insert("", BTreeSet::new());
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for e in tree() {
+            let at = format!("{name}: /{}", e.path);
+            let (parent, leaf) = e.path.rsplit_once('/').unwrap_or(("", &e.path));
+            children.entry(parent).or_default().insert(leaf);
+            let path = format!("/{}", e.path);
+            let a = fs.getattr(&mut dev, Path::new(&path)).unwrap();
+            assert_eq!(a.kind, e.kind, "{at}");
+            assert_eq!(a.mode, e.mode, "{at}");
+            assert_eq!((a.uid, a.gid), (e.uid, e.gid), "{at}");
+            assert_eq!(a.nlink, e.nlink, "{at}");
+            assert_eq!(u64::from(a.mtime), e.mtime, "{at}");
+            let mut xattrs: Vec<_> = fs
+                .xattrs(&mut dev, &path)
+                .unwrap()
+                .into_iter()
+                .map(|x| (x.name, x.value))
+                .collect();
+            xattrs.sort();
+            let mut want = e.xattrs.clone();
+            want.sort();
+            assert_eq!(xattrs, want, "{at}");
+            match e.kind {
+                EntryKind::Dir => {
+                    children.entry(&e.path).or_default();
+                }
+                EntryKind::Symlink => {
+                    assert_eq!(a.size, e.data.len() as u64, "{at}");
+                    let target = Erofs::read_symlink(&fs, &mut dev, &path).unwrap();
+                    assert_eq!(target.as_bytes(), e.data, "{at}");
+                }
+                EntryKind::Char | EntryKind::Block => {
+                    // Linux's "new" encoding: 12-bit major, 20-bit minor.
+                    let (major, minor) = e.dev;
+                    assert_eq!(
+                        a.rdev,
+                        (minor & 0xff) | major << 8 | (minor & !0xff) << 12,
+                        "{at}"
+                    );
+                }
+                EntryKind::Regular => {
+                    assert_eq!(a.size, e.data.len() as u64, "{at}");
+                    let mut r = fs.open_file_reader(&mut dev, &path).unwrap();
+                    let mut got = Vec::new();
+                    r.read_to_end(&mut got).unwrap();
+                    assert!(got == e.data, "{at}: content differs");
+                    // Backwards and scattered, so nothing relies on
+                    // having decoded what precedes a read.
+                    let len = e.data.len() as u64;
+                    for i in 0..if len == 0 { 0 } else { 12 } {
+                        let start = if i == 0 { len - 1 } else { next(len) };
+                        let n = next(9000).min(len - start) as usize + usize::from(i == 0);
+                        let n = n.min((len - start) as usize);
+                        r.seek(SeekFrom::Start(start)).unwrap();
+                        let mut part = vec![0; n];
+                        r.read_exact(&mut part).unwrap();
+                        let want = &e.data[start as usize..start as usize + n];
+                        assert!(part == want, "{at}: bytes at {start}+{n} differ");
+                    }
+                    assert_eq!(r.seek(SeekFrom::End(0)).unwrap(), len);
+                    assert_eq!(r.read(&mut [0; 8]).unwrap(), 0);
+                }
+                _ => assert_eq!(a.size, 0, "{at}"),
+            }
+        }
+        for (dir, want) in children {
+            let listed = fs.list_path(&mut dev, &format!("/{dir}")).unwrap();
+            let got: BTreeSet<&str> = listed.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(got.len(), listed.len(), "{name}: duplicates in /{dir}");
+            assert_eq!(got, want, "{name}: listing of /{dir}");
+        }
+        let root = fs.getattr(&mut dev, Path::new("/")).unwrap();
+        assert_eq!((root.kind, root.mode), (EntryKind::Dir, 0o755));
+        let link = fs.getattr(&mut dev, Path::new("/hardlink")).unwrap();
+        let twin = fs.getattr(&mut dev, Path::new("/tail/t5")).unwrap();
+        let other = fs.getattr(&mut dev, Path::new("/tail/t4")).unwrap();
+        assert_eq!((link.nlink, link.inode), (2, twin.inode), "{name}");
+        assert_ne!(link.inode, other.inode, "{name}");
+        assert!(fs.getattr(&mut dev, Path::new("/tail/missing")).is_err());
+        assert!(fs.open_file_reader(&mut dev, "/tail").is_err());
+    }
+
+    fn compare_all(pack: &[u8], expect: &[(&str, u32, u32)]) {
+        let files = unpack(pack);
+        for &(name, block_size, features) in expect {
+            let image = &files[&format!("{name}.img")];
+            let blob = files.get(&format!("{name}.blob")).map(Vec::as_slice);
+            compare(name, image, blob, block_size, features);
+        }
+    }
+
+    #[test]
+    fn lz4_layouts_match_the_source_tree() {
+        compare_all(
+            LZ4,
+            &[
+                // Compact 2-byte and 4-byte indexes, interlaced plain clusters.
+                ("lz4", 4096, ZERO_PADDING),
+                // Big pclusters (CBLKCNT) in compact indexes.
+                ("lz4hc_big", 4096, COMPR_CFGS),
+                // Full ("legacy") indexes, without and with big pclusters.
+                ("lz4_legacy", 4096, ZERO_PADDING),
+                ("lz4_legacy_big", 4096, COMPR_CFGS),
+                // Hand-edited: every head of /big.txt is a HEAD2 cluster.
+                ("lz4_head2", 4096, ZERO_PADDING),
+                ("lz4_tail", 4096, ZTAILPACKING),
+                ("lz4_frag", 4096, FRAGMENTS),
+                ("lz4_allfrag", 4096, FRAGMENTS | XATTR_PREFIXES),
+                ("lz4_dedupe", 4096, FRAGMENTS),
+                ("lz4_all", 4096, COMPR_CFGS | FRAGMENTS),
+                (
+                    "lz4_legacy_all",
+                    4096,
+                    COMPR_CFGS | ZTAILPACKING | FRAGMENTS,
+                ),
+                ("lz4_b1024", 1024, ZTAILPACKING),
+                ("lz4_b16k", 16384, ZTAILPACKING),
+                // Encoded extents (4- and 16-byte records).
+                ("lz4_48bit", 4096, BIT48 | COMPR_CFGS),
+                // Inodes in a compressed metabox, root NID included.
+                (
+                    "lz4_metabox",
+                    4096,
+                    METABOX | FRAGMENTS | ZTAILPACKING | XATTR_PREFIXES,
+                ),
+                // Compressed directories and long xattr name prefixes.
+                ("lz4_zdir", 4096, COMPR_CFGS | XATTR_PREFIXES),
+            ],
+        );
+    }
+
+    #[cfg(all(feature = "lzma", feature = "gzip"))]
+    #[test]
+    fn lzma_deflate_and_zstd_match_the_source_tree() {
+        compare_all(
+            CODECS,
+            &[
+                ("lzma", 4096, COMPR_CFGS),
+                ("lzma_all", 4096, COMPR_CFGS | FRAGMENTS),
+                ("deflate", 4096, COMPR_CFGS),
+                ("deflate_all", 4096, COMPR_CFGS | ZTAILPACKING | FRAGMENTS),
+                ("zstd", 4096, COMPR_CFGS),
+                ("zstd_all", 4096, COMPR_CFGS | ZTAILPACKING | FRAGMENTS),
+                ("zstd_48bit", 4096, COMPR_CFGS | BIT48 | METABOX | FRAGMENTS),
+                // A different algorithm per file, chosen by compress-hints.
+                ("mixed", 4096, COMPR_CFGS | ZTAILPACKING),
+                // LZ4 data with an LZMA metabox.
+                ("mixed_metabox", 4096, COMPR_CFGS | METABOX),
+            ],
+        );
+    }
+
+    #[test]
+    fn uncompressed_chunked_and_multi_device_match_the_source_tree() {
+        compare_all(
+            UNCOMPRESSED,
+            &[
+                ("plain_b512", 512, 0),
+                ("plain_extended", 4096, 0),
+                ("plain_48bit", 4096, BIT48),
+                ("plain_prefix", 4096, XATTR_PREFIXES),
+                ("chunk_blockmap", 4096, CHUNKED),
+                ("chunk_index", 4096, CHUNKED),
+                ("blobdev", 4096, CHUNKED | DEVICE_TABLE),
+            ],
+        );
+    }
+
+    #[test]
+    fn blob_device_is_required_and_checked() {
+        let files = unpack(UNCOMPRESSED);
+        let (image, blob) = (&files["blobdev.img"], &files["blobdev.blob"]);
+        // Without the blob: metadata and inline files read, chunks do not.
+        let (mut dev, fs) = open(image, None);
+        assert_eq!(fs.extra_device_count(), 1);
+        assert!(!fs.list_path(&mut dev, "/many").unwrap().is_empty());
+        let mut r = fs.open_file_reader(&mut dev, "/big.txt").unwrap();
+        let err = r.read_to_end(&mut Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("open_with"), "{err}");
+        // The wrong number of devices is refused.
+        let mut dev = MemoryBackend::from_bytes(image.clone());
+        let mut opts = OpenOptions::default();
+        for _ in 0..2 {
+            opts.extra_devices
+                .push(Box::new(MemoryBackend::from_bytes(blob.clone())));
+        }
+        assert!(matches!(
+            Erofs::open_with(&mut dev, opts),
+            Err(fstool::Error::InvalidArgument(_))
+        ));
+        // A truncated blob is an error, not a short read.
+        let (mut dev, fs) = open(image, Some(&blob[..4096]));
+        let mut r = fs.open_file_reader(&mut dev, "/big.txt").unwrap();
+        assert!(r.read_to_end(&mut Vec::new()).is_err());
+        // The same blob appended to the primary device at its unified
+        // address reads without extra devices.
+        let mut flat = image.clone();
+        flat.extend_from_slice(blob);
+        let slot = usize::from(u16::from_le_bytes([image[1024 + 88], image[1024 + 89]])) * 128;
+        let uniaddr = u32::from_le_bytes(image[slot + 68..slot + 72].try_into().unwrap());
+        assert_eq!(uniaddr as usize * 4096, image.len());
+        let (mut dev, fs) = open(&flat, None);
+        let big = tree().iter().find(|e| e.path == "big.txt").unwrap();
+        let mut got = Vec::new();
+        fs.open_file_reader(&mut dev, "/big.txt")
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert!(got == big.data);
+    }
+
+    /// Everything a consumer would do with an image that opened, bounded
+    /// so that damaged sizes and directory loops cannot run away.
+    fn exercise(image: Vec<u8>, blob: Option<&[u8]>) {
+        fn walk(fs: &mut Erofs, dev: &mut MemoryBackend, dir: &str, depth: u32, budget: &mut u32) {
+            let Ok(entries) = fs.list_path(dev, dir) else {
+                return;
+            };
+            for e in entries {
+                if *budget == 0 {
+                    return;
+                }
+                *budget -= 1;
+                let path = format!("{dir}/{}", e.name);
+                // Path lookups rescan every directory on the way: sample.
+                if (*budget).is_multiple_of(4) {
+                    let _ = fs.getattr(dev, Path::new(&path));
+                    let _ = fs.xattrs(dev, &path);
+                }
+                match e.kind {
+                    EntryKind::Dir if depth < 8 => walk(fs, dev, &path, depth + 1, budget),
+                    EntryKind::Symlink => {
+                        let _ = Erofs::read_symlink(fs, dev, &path);
+                    }
+                    EntryKind::Regular => {
+                        if let Ok(mut r) = fs.open_file_reader(dev, &path) {
+                            let mut buf = vec![0; 20_000];
+                            let _ = r.read(&mut buf);
+                            if r.seek(SeekFrom::End(-3000)).is_ok() {
+                                let _ = r.read(&mut buf);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut dev = MemoryBackend::from_bytes(image);
+        let mut opts = OpenOptions::default();
+        if let Some(blob) = blob {
+            opts.extra_devices
+                .push(Box::new(MemoryBackend::from_bytes(blob.to_vec())));
+        }
+        let _ = fstool::fs::erofs::probe(&mut dev);
+        let Ok(mut fs) = Erofs::open_with(&mut dev, opts) else {
+            return;
+        };
+        let _ = fs.statfs(&mut dev);
+        walk(&mut fs, &mut dev, "", 0, &mut 160);
+    }
+
+    /// The images whose metadata is hardest to get wrong, with their blobs.
+    fn fragile() -> Vec<(String, Vec<u8>, Option<Vec<u8>>)> {
+        let mut out = Vec::new();
+        let mut lz4 = unpack(LZ4);
+        for name in [
+            "lz4_legacy_all",
+            "lz4_48bit",
+            "lz4_metabox",
+            "lz4_all",
+            "lz4_zdir",
+        ] {
+            out.push((
+                name.to_string(),
+                lz4.remove(&format!("{name}.img")).unwrap(),
+                None,
+            ));
+        }
+        let mut plain = unpack(UNCOMPRESSED);
+        let blob = plain.remove("blobdev.blob");
+        out.push(("blobdev".into(), plain.remove("blobdev.img").unwrap(), blob));
+        #[cfg(all(feature = "lzma", feature = "gzip"))]
+        {
+            let mut codecs = unpack(CODECS);
+            for name in ["lzma_all", "deflate_all", "zstd_48bit", "mixed"] {
+                out.push((
+                    name.to_string(),
+                    codecs.remove(&format!("{name}.img")).unwrap(),
+                    None,
+                ));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn truncated_images_never_panic() {
+        for (_, image, blob) in fragile() {
+            let bs = 1usize << image[1024 + 12];
+            for i in 0..48 {
+                let len = match i {
+                    0..8 => 1000 + i * 37,
+                    _ => image.len() * (i - 7) / 41 + i,
+                }
+                .min(image.len());
+                exercise(image[..len].to_vec(), blob.as_deref());
+                // Also with the block count shrunk to match and the
+                // checksum switched off, so that parsing is reached.
+                let mut cut = image[..len / bs * bs].to_vec();
+                if cut.len() >= 2 * bs.max(1024) {
+                    cut[1024 + 8] &= !1;
+                    let blocks = (cut.len() / bs) as u32;
+                    cut[1024 + 36..1024 + 40].copy_from_slice(&blocks.to_le_bytes());
+                    exercise(cut, blob.as_deref());
+                }
+            }
+            if let Some(blob) = &blob {
+                for len in [0, 1, 4095, 4096, blob.len() / 2, blob.len() - 1] {
+                    exercise(image.clone(), Some(&blob[..len]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corrupted_images_never_panic() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        for (_, image, blob) in fragile() {
+            let mut base = image.clone();
+            base[1024 + 8] &= !1; // no checksum: the damage must be parsed
+            // Every superblock byte, then bytes all over the image, which
+            // for these small images is mostly metadata and index.
+            for pos in 1024..1024 + 144 {
+                for value in [0xff, base[pos] ^ 1] {
+                    let mut bad = base.clone();
+                    bad[pos] = value;
+                    exercise(bad, blob.as_deref());
+                }
+            }
+            for round in 0..200 {
+                let mut bad = base.clone();
+                for _ in 0..1 + round % 3 {
+                    let pos = next(bad.len());
+                    bad[pos] = match next(4) {
+                        0 => 0,
+                        1 => 0xff,
+                        2 => bad[pos] ^ (1 << next(8)),
+                        _ => next(256) as u8,
+                    };
+                }
+                exercise(bad, blob.as_deref());
+            }
+            // Runs of zeros and ones over whole inode slots and index packs.
+            for round in 0..50 {
+                let mut bad = base.clone();
+                let pos = next(bad.len() - 64);
+                bad[pos..pos + 8 + next(56)].fill(if round % 2 == 0 { 0 } else { 0xff });
+                exercise(bad, blob.as_deref());
+            }
+        }
     }
 }

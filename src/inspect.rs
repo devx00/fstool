@@ -169,7 +169,7 @@ pub enum FsKind {
     /// `create` / `repack` (build-once).
     #[cfg(feature = "udf")]
     Udf,
-    /// EROFS, read-only uncompressed files.
+    /// EROFS, read-only.
     #[cfg(feature = "erofs")]
     Erofs,
     /// Btrfs, read-only.
@@ -720,7 +720,7 @@ pub enum AnyFs {
     /// UDF — read (1.02–2.60) + write via `create` / `repack`.
     #[cfg(feature = "udf")]
     Udf(Box<crate::fs::udf::Udf>),
-    /// EROFS, read-only uncompressed files.
+    /// EROFS, read-only.
     #[cfg(feature = "erofs")]
     Erofs(Box<Erofs>),
     /// Btrfs, read-only.
