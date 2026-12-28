@@ -166,6 +166,7 @@ filesystems = [
     "btrfs",
     "erofs",
     "romfs",
+    "wim",
     "affs",
     "apfs",
     "archive",
@@ -312,7 +313,7 @@ qnx-etfs = ["std"]
 ubifs = ["std"]
 jffs2 = ["std"]
 romfs = ["std"]
-wim = ["std"]
+wim = ["std", "dep:purecrypto", "dep:compcol", "compcol/xpress_huffman"]
 uboot = ["std"]
 trx = ["std"]
 android-boot = ["std"]
