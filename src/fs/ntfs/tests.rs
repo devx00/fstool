@@ -912,10 +912,10 @@ fn compressed_data_decodes_via_cu() {
     assert_eq!(buf, b"ABCABC");
 }
 
-// --- Encrypted $DATA is rejected ----------------------------------------
+// --- EFS requires an explicit per-stream key ----------------------------
 
 #[test]
-fn encrypted_data_is_unsupported() {
+fn encrypted_data_requires_key() {
     let cluster_size = (BPS as u32) * (SPC as u32);
     let mft_lcn = 4u64;
     let mft_byte_off = mft_lcn * cluster_size as u64;
@@ -990,7 +990,18 @@ fn encrypted_data_is_unsupported() {
         .unwrap();
 
     // Record 6: efs.dat with ATTR_FLAG_ENCRYPTED set on $DATA.
-    let mut data_attr = build_resident_attr(TYPE_DATA, &[], b"AAAA", 3);
+    let cs = u64::from(cluster_size);
+    let mut data_attr = build_non_resident_attr(
+        TYPE_DATA,
+        &[],
+        &[0x11, 2, 24, 0],
+        0,
+        1,
+        2 * cs,
+        cs + 19,
+        cs + 17,
+        3,
+    );
     data_attr[12..14].copy_from_slice(&ATTR_FLAG_ENCRYPTED.to_le_bytes());
     let rec6 = build_record(
         REC_SIZE as usize,
@@ -1010,11 +1021,39 @@ fn encrypted_data_is_unsupported() {
         .unwrap();
 
     let mut ntfs = Ntfs::open(&mut dev).unwrap();
-    let result = ntfs.open_file_reader(&mut dev, "/efs.dat");
-    match result {
+    match ntfs.open_file_reader(&mut dev, "/efs.dat") {
         Ok(_) => panic!("expected Unsupported error for EFS-encrypted file"),
         Err(crate::Error::Unsupported(msg)) => assert!(msg.contains("EFS")),
         Err(other) => panic!("expected Unsupported, got {other:?}"),
+    }
+    #[cfg(feature = "ntfs-efs")]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        // AES-256 with a zero key encrypts the zero block to this value.
+        // Repeating it makes the CBC plaintext equal the preceding block
+        // except at sector boundaries, where the EFS mask applies.
+        let block = [
+            0xdc, 0x95, 0xc0, 0x78, 0xa2, 0x40, 0x89, 0x89, 0xad, 0x48, 0xa2, 0x14, 0x92, 0x84,
+            0x20, 0x87,
+        ];
+        dev.write_at(24 * cs, &block.repeat(cluster_size as usize / 8))
+            .unwrap();
+        let mut stream = ntfs
+            .open_efs_stream_by_record(&mut dev, 6, "", &[0; 32])
+            .unwrap();
+        let mut data = Vec::new();
+        stream.read_to_end(&mut data).unwrap();
+        assert_eq!(data.len(), cs as usize + 19);
+        assert_eq!(&data[16..32], &block);
+        assert_eq!(
+            &data[cs as usize..][..8],
+            &(0x5816_657b_e916_1312u64 + cs).to_le_bytes()
+        );
+        assert_eq!(&data[cs as usize + 16..], &[block[0], 0, 0]);
+        stream.seek(SeekFrom::Start(cs - 1)).unwrap();
+        let mut cross = [0; 9];
+        stream.read_exact(&mut cross).unwrap();
+        assert_eq!(&cross, &data[cs as usize - 1..cs as usize + 8]);
     }
 }
 
@@ -2539,6 +2578,8 @@ fn non_resident_reader_reads_whole_runs() {
     ] {
         dev.reset();
         let mut reader = NonResidentReader {
+            #[cfg(feature = "ntfs-efs")]
+            fek: None,
             dev: &mut dev,
             cluster_size: cs,
             runs: RunMap::new(runs.clone()).unwrap(),
@@ -4165,4 +4206,67 @@ fn oversized_compression_unit_is_rejected() {
     assert_eq!(compressed_volume(8).read("/lz.dat").unwrap(), b"ABCABC");
     // 2^9 clusters = 2 MiB: fits the device, but no volume has it.
     assert_invalid_image(compressed_volume(9).read("/lz.dat"), "2 MiB unit");
+}
+
+#[cfg(feature = "ntfs-wof")]
+#[test]
+fn wof_named_stream_is_read_as_uncompressed_file() {
+    let content = vec![b'W'; 4096];
+    let framed =
+        compcol::vec::compress_to_vec::<compcol::xpress_huffman::XpressHuffman>(&content).unwrap();
+    let compressed = framed[4..].to_vec();
+    let mut reparse = Vec::new();
+    reparse.extend_from_slice(&0x8000_0017u32.to_le_bytes());
+    reparse.extend_from_slice(&16u16.to_le_bytes());
+    reparse.extend_from_slice(&0u16.to_le_bytes());
+    reparse.extend_from_slice(&1u32.to_le_bytes());
+    reparse.extend_from_slice(&2u32.to_le_bytes());
+    reparse.extend_from_slice(&1u32.to_le_bytes());
+    reparse.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut volume = MiniVol::basic();
+    volume.put_root(vec![mini_entry(
+        6,
+        "wof.bin",
+        content.len() as u64,
+        FileName::NAMESPACE_WIN32,
+    )]);
+    let sparse_data = build_non_resident_attr(
+        TYPE_DATA,
+        &[],
+        &[0x01, 0x01, 0x00],
+        0,
+        0,
+        0,
+        content.len() as u64,
+        content.len() as u64,
+        2,
+    );
+    let compressed_data =
+        build_resident_attr(TYPE_DATA, &utf16_le("WofCompressedData"), &compressed, 3);
+    let reparse_attr = build_resident_attr(TYPE_REPARSE_POINT, &[], &reparse, 4);
+    volume.put_file(
+        6,
+        "wof.bin",
+        vec![sparse_data, compressed_data, reparse_attr],
+    );
+
+    assert_eq!(volume.read("/wof.bin").unwrap(), content);
+    let small = vec![b'S'; 32];
+    let mut resident_volume = MiniVol::basic();
+    resident_volume.put_root(vec![mini_entry(
+        6,
+        "wof-small.bin",
+        small.len() as u64,
+        FileName::NAMESPACE_WIN32,
+    )]);
+    let resident_data = build_resident_attr(TYPE_DATA, &[], &vec![0; small.len()], 2);
+    let compressed_data = build_resident_attr(TYPE_DATA, &utf16_le("WofCompressedData"), &small, 3);
+    let reparse_attr = build_resident_attr(TYPE_REPARSE_POINT, &[], &reparse, 4);
+    resident_volume.put_file(
+        6,
+        "wof-small.bin",
+        vec![resident_data, compressed_data, reparse_attr],
+    );
+    assert_eq!(resident_volume.read("/wof-small.bin").unwrap(), small);
 }

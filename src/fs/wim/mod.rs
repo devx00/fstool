@@ -49,6 +49,18 @@ mod resource;
 mod xml;
 mod xpress;
 
+/// Decode a WOF file-provider chunk with the same XPRESS-Huffman or LZX
+/// implementations used for WIM resources.
+#[doc(hidden)]
+pub(crate) fn decode_wof_chunk(lzx: bool, input: &[u8], output: &mut [u8]) -> Result<()> {
+    let result = if lzx {
+        lzx::decompress(input, output, 1 << 15)
+    } else {
+        xpress::decompress(input, output)
+    };
+    result.map_err(|e| Error::InvalidImage(format!("wim: invalid WOF chunk: {e}")))
+}
+
 use crate::block::BlockDevice;
 use crate::fs::{DirEntry, EntryKind, FileAttrs, FileReadHandle, StatFs, XattrPair};
 use crate::{Error, Result};

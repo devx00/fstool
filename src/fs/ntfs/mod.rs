@@ -3,13 +3,14 @@
 //! ## Status
 //!
 //! Detection, MFT decode, attribute decode, directory walking via
-//! $INDEX_ROOT + $INDEX_ALLOCATION, and streaming reads of $DATA streams
+//! `$INDEX_ROOT` + `$INDEX_ALLOCATION`, and streaming reads of `$DATA` streams
 //! (resident, non-resident, sparse, LZNT1-compressed, and alternate data
 //! streams) are implemented. The driver follows `$ATTRIBUTE_LIST` spill
 //! across multiple MFT records, resolves shared security descriptors via
 //! `$Secure:$SDS` (looked up through `$Secure:$SII`), and case-folds
-//! directory lookups through the `$UpCase` table. Write support is out
-//! of scope.
+//! directory lookups through the `$UpCase` table. The optional `ntfs-wof`
+//! feature decodes WOF file-provider XPRESS and LZX streams. Write support is
+//! out of scope.
 //!
 //! ## Reference
 //!
@@ -46,11 +47,11 @@
 //! ### Reparse points
 //!
 //! `$REPARSE_POINT` data is surfaced via `user.ntfs.reparse` (tag + raw
-//! data). This driver does NOT follow junctions, symlinks or any other
-//! reparse-point type — the target's bytes are intentionally exposed as-is
-//! so the caller can decide whether to interpret them. A symlink read as
-//! a "file" via `open_file_reader` returns the reparse point's
-//! `$DATA` (typically empty) rather than dereferencing the link.
+//! data). The driver does not follow junctions, symlinks, or other reparse
+//! points. With the optional `ntfs-wof` feature, the WOF file provider is
+//! decoded from its `$WofCompressedData` stream; this is not dereferencing a
+//! link or opening a WIM backing image. A symlink read as a "file" via
+//! `open_file_reader` returns the reparse point's `$DATA` (typically empty).
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -63,6 +64,8 @@ pub mod attribute_list;
 pub mod boot;
 mod cache;
 pub mod compression;
+#[cfg(feature = "ntfs-efs")]
+pub mod efs;
 pub mod format;
 pub mod index;
 pub mod logfile;
@@ -72,6 +75,8 @@ pub mod rw;
 pub mod secure;
 pub mod size_plan;
 pub mod upcase_gen;
+#[cfg(feature = "ntfs-wof")]
+mod wof;
 pub mod writer;
 
 use attribute::{
@@ -690,6 +695,8 @@ impl Ntfs {
                     let cap = checked_alloc_len(real_size, dev.total_size(), "$ATTRIBUTE_LIST")?;
                     let cluster_size = self.boot.cluster_size() as u64;
                     let mut reader = NonResidentReader {
+                        #[cfg(feature = "ntfs-efs")]
+                        fek: None,
                         dev: &mut *dev,
                         cluster_size,
                         runs: RunMap::new(runs)?,
@@ -1165,6 +1172,27 @@ impl Ntfs {
         self.stream_reader(dev, rec_no, &records, stream_name)
     }
 
+    /// Open an EFS-encrypted stream with its already-unwrapped AES-256 file
+    /// encryption key. EFS does not authenticate the plaintext: a wrong key
+    /// can produce garbage without a read error. The key is borrowed only
+    /// for this stream and is never applied to another record.
+    #[cfg(feature = "ntfs-efs")]
+    pub fn open_efs_stream_by_record<'a>(
+        &'a mut self,
+        dev: &'a mut dyn BlockDevice,
+        rec_no: u64,
+        stream_name: &str,
+        fek: &'a [u8; 32],
+    ) -> Result<NtfsSeekableReader<'a>> {
+        let records = self.load_record_set(dev, rec_no)?;
+        if !mft::RecordHeader::parse(&records[0].1)?.is_in_use() {
+            return Err(crate::Error::InvalidImage(format!(
+                "ntfs: record {rec_no} is not in use"
+            )));
+        }
+        self.stream_reader_with_key(dev, rec_no, &records, stream_name, Some(fek))
+    }
+
     /// Build the reader for stream `stream_name` of the already-loaded
     /// record set `records` (base record `rec_no` first). Shared by
     /// [`Self::open_stream_by_record`] and [`Self::open_file_seekable`].
@@ -1174,6 +1202,17 @@ impl Ntfs {
         rec_no: u64,
         records: &[(u64, Vec<u8>)],
         stream_name: &str,
+    ) -> Result<NtfsSeekableReader<'a>> {
+        self.stream_reader_with_key(dev, rec_no, records, stream_name, None)
+    }
+
+    fn stream_reader_with_key<'a>(
+        &self,
+        dev: &'a mut dyn BlockDevice,
+        rec_no: u64,
+        records: &[(u64, Vec<u8>)],
+        stream_name: &str,
+        fek: Option<&'a [u8; 32]>,
     ) -> Result<NtfsSeekableReader<'a>> {
         // Gather every $DATA segment matching the requested name across
         // all records in the set. A stream is either one resident
@@ -1191,11 +1230,22 @@ impl Ntfs {
         type Segment = (u64, u64, u64, u64, u64, u8, Vec<Extent>);
         let mut segments: Vec<Segment> = Vec::new();
         let mut is_encrypted = false;
+        #[cfg(feature = "ntfs-wof")]
+        let mut wof_reparse: Option<Vec<u8>> = None;
         let mut is_compressed = false;
         for (_rec, rec_buf) in records {
             let h = mft::RecordHeader::parse(rec_buf)?;
             for attr_res in AttributeIter::new(rec_buf, h.first_attribute_offset as usize) {
                 let attr = attr_res?;
+                #[cfg(feature = "ntfs-wof")]
+                if stream_name.is_empty() && attr.type_code == TYPE_REPARSE_POINT {
+                    if let AttributeKind::Resident { value, .. } = attr.kind
+                        && wof::is_wof_reparse(value)
+                    {
+                        wof_reparse = Some(value.to_vec());
+                    }
+                    continue;
+                }
                 if attr.type_code != TYPE_DATA {
                     continue;
                 }
@@ -1238,12 +1288,39 @@ impl Ntfs {
             }
         }
 
-        if is_encrypted {
+        if is_encrypted && fek.is_none() {
             return Err(crate::Error::Unsupported(
-                "ntfs: encrypted $DATA (EFS) is not supported".into(),
+                "ntfs: encrypted $DATA requires an EFS file encryption key".into(),
+            ));
+        }
+        if fek.is_some() && (!is_encrypted || is_compressed || resident_bytes.is_some()) {
+            return Err(crate::Error::InvalidArgument(
+                "ntfs: expected a nonresident, uncompressed EFS stream".into(),
             ));
         }
 
+        #[cfg(feature = "ntfs-wof")]
+        if let (Some(reparse), Some(bytes)) = (wof_reparse.as_ref(), resident_bytes.as_ref()) {
+            if !segments.is_empty() {
+                return Err(duplicated());
+            }
+            let volume_size = dev.total_size();
+            let compressed = self.stream_reader(dev, rec_no, records, "WofCompressedData")?;
+            let mut stream = Vec::new();
+            compressed
+                .take(volume_size.saturating_add(1))
+                .read_to_end(&mut stream)?;
+            if stream.len() as u64 > volume_size {
+                return Err(crate::Error::InvalidImage(
+                    "ntfs: WOF data stream exceeds volume size".into(),
+                ));
+            }
+            let bytes = wof::decode(reparse, &stream, bytes.len() as u64, volume_size)?;
+            return Ok(NtfsSeekableReader::Resident(ResidentReader {
+                bytes,
+                pos: 0,
+            }));
+        }
         if let Some(bytes) = resident_bytes {
             if !segments.is_empty() {
                 return Err(duplicated());
@@ -1294,6 +1371,25 @@ impl Ntfs {
             next_vcn = end_vcn;
             runs.extend(seg.6.iter().copied());
         }
+        #[cfg(feature = "ntfs-wof")]
+        if let Some(reparse) = wof_reparse {
+            let volume_size = dev.total_size();
+            let compressed = self.stream_reader(dev, rec_no, records, "WofCompressedData")?;
+            let mut stream = Vec::new();
+            compressed
+                .take(volume_size.saturating_add(1))
+                .read_to_end(&mut stream)?;
+            if stream.len() as u64 > volume_size {
+                return Err(crate::Error::InvalidImage(
+                    "ntfs: WOF data stream exceeds volume size".into(),
+                ));
+            }
+            let bytes = wof::decode(&reparse, &stream, real_size, volume_size)?;
+            return Ok(NtfsSeekableReader::Resident(ResidentReader {
+                bytes,
+                pos: 0,
+            }));
+        }
 
         let cluster_size = self.boot.cluster_size() as u64;
         if is_compressed && compression_unit > 0 {
@@ -1320,6 +1416,8 @@ impl Ntfs {
         }
 
         Ok(NtfsSeekableReader::NonResident(NonResidentReader {
+            #[cfg(feature = "ntfs-efs")]
+            fek,
             dev,
             cluster_size,
             runs: RunMap::new(runs)?,
@@ -1791,6 +1889,8 @@ impl std::io::Seek for ResidentReader {
 /// `initialized_size` (but before `real_size`) read as zero — that's the
 /// NTFS "valid data length" semantics.
 pub struct NonResidentReader<'a> {
+    #[cfg(feature = "ntfs-efs")]
+    fek: Option<&'a [u8; 32]>,
     dev: &'a mut dyn BlockDevice,
     cluster_size: u64,
     runs: RunMap,
@@ -1894,7 +1994,11 @@ impl<'a> Read for NonResidentReader<'a> {
         // A request reaching past the current cluster is served straight
         // from the device, one read per contiguous run, instead of being
         // bounced cluster by cluster through `cluster_buf`.
-        if out.len() as u64 > cs - off as u64 {
+        #[cfg(feature = "ntfs-efs")]
+        let direct = self.fek.is_none();
+        #[cfg(not(feature = "ntfs-efs"))]
+        let direct = true;
+        if direct && out.len() as u64 > cs - off as u64 {
             return self.read_span(out, vcn, off as u64);
         }
         if !self.cached_cluster_filled || self.cached_vcn != vcn {
@@ -1904,6 +2008,11 @@ impl<'a> Read for NonResidentReader<'a> {
                     self.dev
                         .read_at(p, &mut self.cluster_buf)
                         .map_err(std::io::Error::other)?;
+                    #[cfg(feature = "ntfs-efs")]
+                    if let Some(fek) = self.fek {
+                        efs::decrypt_data(&mut self.cluster_buf, fek, vcn * cs)
+                            .map_err(std::io::Error::other)?;
+                    }
                 }
                 None => {
                     // Sparse: read as zero.

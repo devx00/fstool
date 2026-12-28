@@ -153,7 +153,7 @@ alloc = []
 #
 # which drops `clap` and `rustyline` (and their ~30 transitive crates)
 # while keeping every format.
-codecs = ["gzip", "xz", "lzma", "lz4", "zstd", "lzo", "bzip2", "brotli", "lzip", "compress", "deflate64", "zip-legacy", "zip-aes", "cab", "amiga-lzx", "lha", "arc", "sit", "sevenz", "sevenz-aes", "sevenz-write", "rar", "rar-aes", "rpm", "deb", "xar", "lzfse", "dmg-bzip2", "dmg-lzfse", "dmg-write-zlib", "dmg-write-bzip2", "dmg-write-lzma", "dmg-write-lzfse"]
+codecs = ["gzip", "xz", "lzma", "lz4", "zstd", "lzo", "bzip2", "brotli", "lzip", "compress", "deflate64", "zip-legacy", "zip-aes", "cab", "amiga-lzx", "lha", "arc", "sit", "sevenz", "sevenz-aes", "sevenz-write", "rar", "rar-aes", "rpm", "deb", "xar", "ntfs-wof", "lzfse", "dmg-bzip2", "dmg-lzfse", "dmg-write-zlib", "dmg-write-bzip2", "dmg-write-lzma", "dmg-write-lzfse"]
 
 # ---------------------------------------------------------------------
 # Filesystems. One feature per backend, every one on by default through
@@ -201,6 +201,7 @@ filesystems = [
     "iso9660",
     "littlefs",
     "ntfs",
+    "ntfs-efs",
     "ramfs",
     "squashfs",
     "tar",
@@ -258,6 +259,8 @@ ext = ["std"]
 xfs = ["std"]
 # NTFS.
 ntfs = ["std"]
+ntfs-efs = ["ntfs", "dep:purecrypto"]
+ntfs-wof = ["ntfs", "wim"]
 # F2FS.
 f2fs = ["std", "fscrypt"]
 # APFS. `intl` supplies the NFD normalisation + case folding the drec
