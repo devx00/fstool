@@ -468,7 +468,9 @@ mod tests {
         assert_ne!(le, be);
         assert_eq!(
             le[0],
-            (0..16u64).map(|i| 0x0302_0100 + i * 0x0404_0404).sum()
+            (0..16u64)
+                .map(|i| 0x0302_0100 + i * 0x0404_0404)
+                .sum::<u64>()
         );
         assert_eq!(fletcher2(&data, En::Le)[0], {
             (0..4u64).fold(0u64, |a, i| {
