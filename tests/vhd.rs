@@ -758,3 +758,29 @@ fn corruption_behind_valid_checksums_never_panics() {
         }
     }
 }
+
+/// The generic image opener decodes VHDs. A fixed disk is raw sectors plus
+/// a footer, so a writable open leaves it a plain file; anything else is
+/// decoded either way.
+#[test]
+fn opened_by_open_image() {
+    use fstool::block::{open_image, open_image_read_only};
+    let dir = scratch("open_image");
+    let fixed = dir.join("fixed.vhd");
+    std::fs::write(&fixed, fixture("vhd_qemu_fixed.vhd.zrl")).unwrap();
+    let mut disk = open_image_read_only(&fixed).unwrap();
+    assert_same(&read_all(disk.as_mut()), &source());
+    drop(disk);
+    assert_eq!(open_image(&fixed).unwrap().total_size(), SIZE + 512);
+
+    let dynamic = dir.join("dynamic.vhd");
+    std::fs::write(&dynamic, fixture("vhd_qemu_dynamic.vhd.zrl")).unwrap();
+    let mut want = source();
+    want.resize(9_469_952, 0);
+    assert_same(
+        &read_all(open_image_read_only(&dynamic).unwrap().as_mut()),
+        &want,
+    );
+    assert_same(&read_all(open_image(&dynamic).unwrap().as_mut()), &want);
+    let _ = std::fs::remove_dir_all(dir);
+}

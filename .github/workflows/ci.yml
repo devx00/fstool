@@ -170,7 +170,13 @@ jobs:
                        std,archive,deflate64 std,archive,zip-aes std,tar,bzip2 \
                        std,hfs std,hfs-plus std,apfs std,xfs std,ntfs std,f2fs \
                        std,iso9660 std,hybrid std,udf std,squashfs std,cramfs std,grf std,affs std,ramfs \
-                       std,btrfs std,erofs std,fat,vmdk std,fat,vhdx \
+                       std,btrfs std,erofs std,fat,vmdk std,fat,vhdx std,fat,vhd std,fat,vdi \
+                       std,fat,parallels std,fat,text-image std,ubifs std,android-super,ramfs \
+                       std,android-block-ota,ramfs std,android-boot std,android-payload \
+                       std,zfs std,ufs std,jfs std,reiserfs std,nilfs2 std,minix std,romfs \
+                       std,jffs2 std,yaffs std,spiffs std,qnx4 std,qnx6 std,qnx-ifs std,qnx-efs \
+                       std,qnx-etfs std,wim std,uboot std,trx std,rar std,rar-aes std,rpm std,deb \
+                       std,xar \
                        cli,readline,btrfs cli,readline,erofs \
                        std,fat,qcow2 std,ext,luks std,ext,tar,ramfs std,hfs-plus,sparse-image \
                        cli,readline,fat cli,readline,ext,spec cli,readline,filesystems,containers,codecs; do

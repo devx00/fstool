@@ -204,6 +204,9 @@ mod host {
         if let Some(dev) = virtual_disk::open(path)? {
             return Ok(dev);
         }
+        if let Some(dev) = open_read_only_container(path, false)? {
+            return Ok(dev);
+        }
         let file = FileBackend::open(path)?;
         open_maybe_luks(file, path, password, false)
     }
@@ -221,6 +224,48 @@ mod host {
         Ok(())
     }
 
+    /// Containers that are only ever read: VHD, VDI, Parallels and the
+    /// text encodings (Intel HEX, S-record, TI-TXT). A fixed VHD is raw
+    /// sectors with a trailing footer, so a writable open leaves it as a
+    /// plain file.
+    fn open_read_only_container(
+        path: &Path,
+        read_only: bool,
+    ) -> crate::Result<Option<Box<dyn BlockDevice>>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        #[cfg(any(
+            feature = "vhd",
+            feature = "vdi",
+            feature = "parallels",
+            feature = "text-image"
+        ))]
+        {
+            let mut file = FileBackend::open_read_only(path)?;
+            #[cfg(feature = "vhd")]
+            if vhd::probe(&mut file)?
+                && (read_only || vhd::inspect(&mut file)?.disk_type != vhd::DiskType::Fixed)
+            {
+                return Ok(Some(Box::new(vhd::open_path(path)?)));
+            }
+            #[cfg(feature = "vdi")]
+            if vdi::probe(&mut file)? {
+                return Ok(Some(Box::new(vdi::open_path(path)?)));
+            }
+            #[cfg(feature = "parallels")]
+            if parallels::probe(&mut file)? {
+                return Ok(Some(Box::new(parallels::open_path(path)?)));
+            }
+            #[cfg(feature = "text-image")]
+            if text_image::probe(&mut file)? {
+                return Ok(Some(Box::new(text_image::open(Box::new(file))?)));
+            }
+        }
+        let _ = read_only;
+        Ok(None)
+    }
+
     /// Open a qcow2 image, with or without a passphrase.
     #[cfg(feature = "qcow2")]
     fn open_qcow2(
@@ -228,20 +273,37 @@ mod host {
         password: Option<&str>,
         read_only: bool,
     ) -> crate::Result<Box<dyn BlockDevice>> {
-        #[cfg(feature = "qcow2-crypto")]
-        if let Some(password) = password {
-            return Ok(if read_only {
-                Box::new(Qcow2Backend::open_encrypted_read_only(path, password)?)
-            } else {
-                Box::new(Qcow2Backend::open_encrypted(path, password)?)
-            });
+        if !read_only {
+            #[cfg(feature = "qcow2-crypto")]
+            if let Some(password) = password {
+                return Ok(Box::new(Qcow2Backend::open_encrypted(path, password)?));
+            }
+            return Ok(Box::new(Qcow2Backend::open(path)?));
         }
-        let _ = password;
-        Ok(if read_only {
-            Box::new(Qcow2Backend::open_read_only(path)?)
-        } else {
-            Box::new(Qcow2Backend::open(path)?)
-        })
+        #[cfg(feature = "qcow2-crypto")]
+        let first = match password {
+            Some(password) => Qcow2Backend::open_encrypted_read_only(path, password),
+            None => Qcow2Backend::open_read_only(path),
+        };
+        #[cfg(not(feature = "qcow2-crypto"))]
+        let first = Qcow2Backend::open_read_only(path);
+        // The writable backend reads self-contained images; the read-only
+        // reader adds backing chains, external data files and the newer
+        // compression types. Backing files are looked up only beside the
+        // image, never wherever its header points.
+        match first {
+            Ok(dev) => Ok(Box::new(dev)),
+            Err(first) => {
+                let mut opts =
+                    qcow2::Qcow2Options::new().external(qcow2::ExternalPolicy::ImageDirectory);
+                if let Some(password) = password {
+                    opts = opts.password(password);
+                }
+                qcow2::Qcow2Reader::open_with(path, opts)
+                    .map(|dev| Box::new(dev) as Box<dyn BlockDevice>)
+                    .map_err(|_| first)
+            }
+        }
     }
 
     /// If `file` turns out to be a LUKS container, unlock it; otherwise hand
@@ -262,11 +324,21 @@ mod host {
                 path.display()
             )));
         };
-        Ok(if read_only {
-            Box::new(LuksBackend::open_read_only(file, password)?)
-        } else {
-            Box::new(LuksBackend::open(file, password)?)
-        })
+        if !read_only {
+            return Ok(Box::new(LuksBackend::open(file, password)?));
+        }
+        // The writable backend covers the common layouts; the read-only
+        // reader covers the rest (other ciphers, integrity, detached
+        // segments), so fall back to it before giving up.
+        match LuksBackend::open_read_only(file, password) {
+            Ok(dev) => Ok(Box::new(dev)),
+            Err(first) => luks::open_with(
+                FileBackend::open_read_only(path)?,
+                luks::OpenOptions::new().passphrase(password),
+            )
+            .map(|dev| Box::new(dev) as Box<dyn BlockDevice>)
+            .map_err(|_| first),
+        }
     }
 
     #[cfg(not(feature = "luks"))]
@@ -506,6 +578,9 @@ mod host {
             ))?));
         }
         if let Some(dev) = virtual_disk::open(path)? {
+            return Ok(dev);
+        }
+        if let Some(dev) = open_read_only_container(path, true)? {
             return Ok(dev);
         }
         let file = FileBackend::open_read_only(path)?;

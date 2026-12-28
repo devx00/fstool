@@ -132,9 +132,9 @@ See the [API example](examples/image.rs), [image lifecycle tests](tests/image_ap
   images, including checksum verification.
 - [x] Read and convert [standalone VMDK and VHDX](docs/virtual-disks.md)
   images. Compare generated images against QEMU.
-- [ ] Support compressed EROFS, Btrfs compression and subvolumes, and
-  system image creation with an EROFS formatter.
-- [ ] Evaluate split and stream-optimized VMDK, VHDX differencing disks
-  and legacy VHD. Scope ZFS independently given its pool and dataset model.
+- [x] Read compressed and multi-device EROFS, compressed Btrfs, legacy
+  VHD, VDI and Parallels disks, and ZFS pools.
+- [ ] System image creation with an EROFS formatter.
+- [ ] Evaluate split and stream-optimized VMDK and VHDX differencing disks.
 - [ ] Before 1.0, document API compatibility, error guarantees, feature
   combinations and recovery semantics for each writable backend.

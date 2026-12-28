@@ -670,3 +670,16 @@ fn truncation_and_corruption_never_panic() {
         }
     }
 }
+
+#[test]
+fn opened_by_open_image() {
+    let dir = scratch("open_image");
+    let path = dir.join("dynamic.vdi");
+    std::fs::write(&path, fixture("vdi_qemu_dynamic.vdi.zrl")).unwrap();
+    let mut want = vdi::open(mem(fixture("vdi_qemu_dynamic.vdi.zrl"))).unwrap();
+    let want = read_all(&mut want);
+    let mut got = fstool::block::open_image(&path).unwrap();
+    assert_same(&read_all(got.as_mut()), &want);
+    assert!(want.iter().any(|&b| b != 0));
+    let _ = std::fs::remove_dir_all(dir);
+}

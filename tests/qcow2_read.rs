@@ -1017,3 +1017,15 @@ fn hostile_header_fields() {
         "{err}"
     );
 }
+
+/// The generic read-only opener reaches the reader for images the
+/// writable backend does not take.
+#[cfg(feature = "zstd")]
+#[test]
+fn opened_by_open_image_read_only() {
+    let path = std::env::temp_dir().join(format!("fstool-qcow2-open-{}.qcow2", std::process::id()));
+    std::fs::write(&path, fixture("zstd_c64k.qcow2")).unwrap();
+    let mut dev = fstool::block::open_image_read_only(&path).unwrap();
+    check("zstd_c64k.qcow2", dev.as_mut(), &a320());
+    let _ = std::fs::remove_file(path);
+}

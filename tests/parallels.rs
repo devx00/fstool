@@ -179,10 +179,15 @@ fn qemu_expanding() {
 
 /// Unpack a committed bundle into a scratch `.hdd` directory.
 fn unpack(kind: &str) -> PathBuf {
+    unpack_for("bundles", kind)
+}
+
+/// Each caller unpacks into its own directory: tests run in parallel.
+fn unpack_for(user: &str, kind: &str) -> PathBuf {
     let src = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join(format!("parallels_ploop_{kind}.hdd"));
-    let dir = scratch(&format!("ploop_{kind}")).join("disk.hdd");
+    let dir = scratch(&format!("{user}_{kind}")).join("disk.hdd");
     std::fs::create_dir_all(&dir).unwrap();
     for entry in std::fs::read_dir(&src).unwrap() {
         let path = entry.unwrap().path();
@@ -605,7 +610,7 @@ type Case<'a> = (Vec<u8>, Option<&'a Arc<Vec<u8>>>);
 #[test]
 fn truncation_and_corruption_never_panic() {
     let zeros = Arc::new(vec![0u8; SIZE as usize]);
-    let dir = unpack("v1");
+    let dir = unpack_for("damage", "v1");
     let d = parallels::bundle_descriptor(&dir).unwrap();
     let top = &d.storages[0]
         .images

@@ -347,7 +347,7 @@ xar = ["archive", "xml", "gzip", "dep:purecrypto"]
 # Disk-image containers — the `BlockDevice` layers between a host file
 # and the filesystem inside it. All `std`.
 # ---------------------------------------------------------------------
-containers = ["vmdk", "vhdx", "qcow2", "dmg", "dmg-write", "diskcopy", "dmg-encrypted", "dmg-encrypted-write", "dmg-encrypted-recovery", "luks", "qcow2-crypto", "sparse-image"]
+containers = ["vmdk", "vhdx", "vhd", "vdi", "parallels", "text-image", "ubi", "android-super", "android-block-ota", "qcow2", "dmg", "dmg-write", "diskcopy", "dmg-encrypted", "dmg-encrypted-write", "dmg-encrypted-recovery", "luks", "qcow2-crypto", "sparse-image"]
 # Standalone virtual disks.
 vmdk = ["std"]
 vhdx = ["std"]

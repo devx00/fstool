@@ -84,8 +84,8 @@ CLI.
 | ext2       | ✅    | ✅     | ✅              | byte-exact with `genext2fs` on the same input                                                                      |
 | ext3       | ✅    | ✅     | ✅              | + JBD2 journal — real transactions on `open_file_rw` (Path A)                                                      |
 | ext4       | ✅    | ✅     | ✅              | extents (read + write: any depth), FILETYPE, `metadata_csum`, xattrs, JBD2; images that **grow on demand** (`-O autogrow=true`) and an **external journal** file (`-O external_journal=true`) — see [Growing ext images](#growing-ext-images-autogrow) |
-| [EROFS](docs/erofs.md) | ✅ | — | — | Single-device, uncompressed flat and inline data |
-| [Btrfs](docs/btrfs.md) | ✅ | — | — | Top-level filesystem on one device, uncompressed files |
+| [EROFS](docs/erofs.md) | ✅ | — | — | Flat, chunk-based and compressed files (LZ4, MicroLZMA, DEFLATE, Zstandard), multi-device images through `Erofs::open_with`, xattrs |
+| [Btrfs](docs/btrfs.md) | ✅ | — | — | Read-only, including zlib / LZO / zstd compressed files |
 | FAT12/16/32 | ✅    | ✅     | ✅              | one backend for all three widths; the flavour follows the data-cluster count, not the `fs_type` string. VFAT LFN entries, 8.3 short-name aliases. FAT12/16 use the fixed root region (sized by `-O root_entries=`, default 224 on floppy-sized media / 512 otherwise) and so cannot grow the root; validated against `fsck.vfat` + `mtools` both ways |
 | exFAT      | ✅    | ✅     | ✅              | format + create + remove + flush + `open_file_rw`                                                                  |
 | tar        | ✅    | ✅     | —              | ustar + PAX, `SCHILY.xattr.*` for xattrs; streaming-only                                                           |
@@ -97,7 +97,7 @@ CLI.
 | NTFS       | ✅    | ✅     | ✅              | MFT, attributes, $DATA + ADS, indexes; xattr map; multi-class `$Secure` ($SDS/$SDH/$SII); real `$LogFile` LFS records (Path A) |
 | F2FS       | ✅    | ✅     | —              | CP / NAT / dnodes / inline data + dentries; writer passes `fsck.f2fs`; **build-once** — the writer serializes the whole FS from memory at flush, so a re-opened image is read-only (reports `Immutable`) |
 | littlefs   | ✅    | ✅     | ✅              | The embedded-flash filesystem (`lfs2`, disk versions 2.0 + 2.1): metadata pairs with CRC-committed logs, CTZ skip-list files, inline small files, user attributes (surfaced as `user.littlefs.<type>` xattrs). Every mutation is a real littlefs commit, so `create` / `repack` / `add` / `rm` / `open_file_rw` all write images the reference C implementation mounts and keeps writing to — cross-validated both directions against `littlefs-python` (upstream `lfs.c`), including block-for-block agreement on which blocks are live. No symlinks, device nodes or POSIX metadata: the format has none |
-| SquashFS   | ✅    | ✅     | —              | gzip / xz / lz4 / zstd / lzo / lzma via Cargo features; writer round-trips via `unsquashfs`; repack-only           |
+| SquashFS   | ✅    | ✅     | —              | **Read**: versions 1.x to 4.0, either byte order for 1.x–3.x, gzip / xz / lz4 / zstd / lzo / lzma via Cargo features, plus the vendor LZMA framings found in router firmware. **Write**: 4.0, round-trips via `unsquashfs`; repack-only |
 | cramfs     | ✅    | ✅     | —              | Linux compressed ROM FS: zlib blocks, either byte order on read, superblock at byte 0 or 512; `create -t cramfs` / `repack` write v2 images (sorted dirs, CRC) in either byte order (`-O endian=big`), optionally behind a 512-byte boot pad (`-O boot_pad=true`), and pass `fsck.cramfs`; `info` checks the CRC. Format limits: 16 MiB per file, every file must start within the first 256 MiB, uid 16-bit / gid 8-bit (truncated like `mkfs.cramfs`), device major/minor ≤ 255, no timestamps; repack-only |
 | ISO 9660   | ✅    | ✅     | —              | PVD + Joliet (UCS-2) + Rock Ridge (PX/NM/SL/TF) + El Torito boot catalog; repack-only                              |
 | UDF        | ✅    | ✅     | —              | **Read**: UDF 1.02–2.60 on 512/1024/2048/4096-byte blocks — physical, sparable, virtual (VAT, write-once media) and metadata (2.50+, mirror fallback) partitions; FE/EFE, ICB strategy 4/4096, short/long/extended/embedded ADs + AED chains, sparse extents, CS0 8/16-bit names, symlinks, hard links, devices, permissions, timestamps; every tag checksum + CRC verified, hostile input bounded. **Write**: 1.02 / 1.50 / 2.01 / 2.50 (metadata partition + duplicated mirror), each validated with `fsck_udf` and a macOS kernel mount; >4 GiB and sparse files, labels; xattrs are reported as unsupported. `fstool::fs::udf::layout` records a UDF view over payload a hybrid-image planner already placed; repack-only |
@@ -107,11 +107,18 @@ CLI.
 | ar         | ✅    | ✅     | —              | GNU + BSD long names (read), GNU write; flat (no directories); repack-only                                       |
 | cab        | ✅    | —     | —              | Microsoft Cabinet read-only: Store / MSZIP / LZX / Quantum folders decode via `compcol` (cross-checked with `cabextract`). Spanned cabinets and creation are unsupported |
 | lzx        | ✅    | —     | —              | Amiga LZX read-only: Store + LZX (mode 2) merged groups via `compcol::amiga_lzx`; container cross-checked with `unlzx`. Creation unsupported |
-| rar        | ✅    | —     | —              | RAR5 read-only incl. **solid** archives (a sequential walk / `repack` decodes the group once): Store + compressed (no-filter / x86 E8E9) via `compcol::rar5`; cross-checked with `unrar`. RAR4, encryption, stored-in-solid, other filters and creation are unsupported |
+| rar        | ✅    | —     | —              | RAR 1.5, 2.0, 3.x/4.x and 5 read-only: every compression method and standard filter, **solid** and **multi-volume** archives, symlinks and hard links, CRC-32 / BLAKE2sp verified; cross-checked against archives written by RARLAB's tools. **Encrypted** archives (legacy ciphers; AES with `rar-aes`), including encrypted headers, read with `--password`. Non-standard RarVM filter programs and creation are unsupported |
 | lha        | ✅    | —     | —              | LHA / LZH read-only: walks level-0/1/2 headers (long names + directories). `-lh0-` store decodes + is cross-checked with `lha`; the lh1/4/5/6/7 LZSS+Huffman methods list but read as `Unsupported` pending an `lha` codec in `compcol`. Creation unsupported |
 | arc        | ✅    | —     | —              | SEA ARC read-only: walks the flat header chain. Stored methods (1 old / 2) decode; the compressed methods (RLE90 / squeeze / crunch / squash) list but read as `Unsupported` pending ARC codecs in `compcol`. Creation unsupported |
 | sit        | ✅    | —     | —              | StuffIt read-only: classic `SIT!` container (data-fork indexing, folder markers). Method 0 (store) decodes; compressed methods + StuffIt 5 list/detect but read as `Unsupported` pending StuffIt codecs in `compcol`. Creation unsupported |
 | 7z         | ✅    | ✅     | —              | 7-Zip: parses the container (incl. packed headers + solid folders sliced per substream) and runs each folder's coder graph (bind pairs, multiple packed streams), streaming. Decodes **LZMA2** (the default), **LZMA**, **PPMd**, **BZip2**, **Deflate** and **Copy**, through the **BCJ** (x86), **PPC**, **IA64**, **ARM**, **ARMT**, **SPARC**, **ARM64**, **RISC-V** and **Delta** filters and the 4-stream **BCJ2** (cross-checked against archives written by `7zz`). PPMd models up to 256 MiB. **Encrypted** (7zAES) archives read with `--password` / `--password-file` (`sevenz-aes`), including encrypted headers (`-mhe=on`); a wrong password is reported as such (CRC / decode check after decryption). File and header CRCs are verified. Metadata is read: Unix modes (or read-only DOS attributes), mtime / atime / ctime and symlinks (targets decoded from their data stream), so `repack in.7z out.tar` keeps them. **Write** (`sevenz-write`): `create -t 7z` / `build` / `repack … out.7z` stream **LZMA2** solid folders (or one per file with `-O solid=false`; `solid_size=` caps a folder) or **Copy** (`compression=copy` / `level=0`), with an LZMA-packed header as 7-Zip writes it (`header_compression=false` for a plain one); `level=0..9` (LZMA2 effort and default dictionary, xz presets: 8 MiB at 6, 64 MiB at 9), `dict_size=` up to 1.5 GiB; `filter=bcj|arm|armt|arm64|ppc|sparc|ia64|riscv|delta:N` puts a branch / Delta filter in front; `--password` (with `sevenz-aes`) encrypts with 7zAES, file names included unless `-O encrypt_header=false`; Unix modes, mtime / atime / ctime and symlinks kept, device nodes dropped on repack |
+| rpm / deb / xar | ✅ | — | — | Package archives, read-only. RPM v3 / v4 / v6 with any payload compression, digests verified; DEB 2.0 and 0.939000, control files under `/DEBIAN/`; xar and macOS flat packages with xattrs. Signatures are parsed, not verified |
+| ZFS, UFS1/2, JFS, ReiserFS, NILFS2, Minix, romfs | ✅ | — | — | Read-only |
+| JFFS2, UBIFS, YAFFS1/2, SPIFFS | ✅ | — | — | Read-only flash filesystems; UBIFS reads bare or inside a UBI image |
+| QNX4, QNX6, QNX IFS / EFS / ETFS | ✅ | — | — | Read-only |
+| WIM        | ✅    | —     | —              | Windows imaging archives, read-only |
+| U-Boot uImage / FIT, TRX | ✅ | — | — | Firmware image containers, read-only: each component is a file |
+| Android boot / OTA payload | ✅ | — | — | `boot`, `init_boot` and `vendor_boot` images (header v0–v4) and `payload.bin` (full and delta), read-only |
 
 `🚧` marks writers / mutation paths with known gaps (see Limitations).
 All writable filesystems — ext2/3/4, FAT12/16/32, exFAT, XFS, HFS+, NTFS,
@@ -126,7 +133,11 @@ through a real transaction so a crash mid-write leaves an image the
 host's `fsck` can replay.
 
 `qcow2`, `LUKS`, `dmg` and Apple's sparse images are **not** in the table above: they aren't
-filesystems but *disk-image containers*. They live one layer down, as
+filesystems but *disk-image containers*. VHD, VDI, Parallels disks and
+Intel HEX / S-record / TI-TXT files are read-only containers that
+`open_image` decodes transparently; Android `super` images and
+block-based OTAs are read through `fstool::block::android_super` and
+`fstool::block::android_block_ota`. They live one layer down, as
 `BlockDevice` backends (see the architecture diagram and "Partitions,
 block devices, qcow2, LUKS"), presenting a flat byte-addressable device that
 any of the filesystems above is then laid down *inside* — fstool reads

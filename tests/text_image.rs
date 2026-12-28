@@ -874,3 +874,18 @@ fn corrupted_input_never_panics() {
     }
     exercise(jumps.as_bytes());
 }
+
+#[test]
+fn opened_by_open_image() {
+    let path = std::env::temp_dir().join(format!("fstool-text-image-{}.hex", std::process::id()));
+    std::fs::write(&path, I32).unwrap();
+    let mut want = open(I32);
+    let mut got = fstool::block::open_image_read_only(&path).unwrap();
+    assert_eq!(got.total_size(), want.total_size());
+    let mut a = vec![0u8; want.total_size() as usize];
+    let mut b = a.clone();
+    want.read_at(0, &mut a).unwrap();
+    got.read_at(0, &mut b).unwrap();
+    assert!(a == b && a.iter().any(|&x| x != 0));
+    let _ = std::fs::remove_file(path);
+}
