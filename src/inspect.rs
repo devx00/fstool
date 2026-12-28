@@ -226,6 +226,9 @@ pub enum FsKind {
     /// NILFS2, read-only.
     #[cfg(feature = "nilfs2")]
     Nilfs2,
+    /// JFFS2 flash image, read-only.
+    #[cfg(feature = "jffs2")]
+    Jffs2,
 }
 
 /// The error for a format whose on-disk signature was recognised (or whose
@@ -314,6 +317,9 @@ static READERS: &[ReaderSpec] = &[
     // Two-byte magic at the ext superblock's offset: probed after ext.
     #[cfg(feature = "minix")]
     reader!(Minix, "minix", false, minix::Minix),
+    // No superblock: recognised by a first node with a valid header CRC.
+    #[cfg(feature = "jffs2")]
+    reader!(Jffs2, "jffs2", false, jffs2::Jffs2),
     // No magic at a fixed offset: recognised by table consistency.
     #[cfg(feature = "spiffs")]
     reader!(Spiffs, "spiffs", false, spiffs::Spiffs),

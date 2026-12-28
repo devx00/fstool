@@ -81,6 +81,7 @@ compile_error!(
         feature = "uboot",
         feature = "trx",
         feature = "nilfs2",
+        feature = "jffs2",
         feature = "affs",
         feature = "apfs",
         feature = "archive",

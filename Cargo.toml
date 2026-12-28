@@ -182,6 +182,7 @@ filesystems = [
     "uboot",
     "trx",
     "nilfs2",
+    "jffs2",
     "affs",
     "apfs",
     "archive",
