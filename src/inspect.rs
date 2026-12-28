@@ -217,6 +217,15 @@ pub enum FsKind {
     /// YAFFS1 / YAFFS2 NAND image, read-only.
     #[cfg(feature = "yaffs")]
     Yaffs,
+    /// U-Boot legacy image or FIT, read-only: members appear as files.
+    #[cfg(feature = "uboot")]
+    Uboot,
+    /// Broadcom TRX firmware container, read-only.
+    #[cfg(feature = "trx")]
+    Trx,
+    /// NILFS2, read-only.
+    #[cfg(feature = "nilfs2")]
+    Nilfs2,
 }
 
 /// The error for a format whose on-disk signature was recognised (or whose
@@ -291,10 +300,17 @@ static READERS: &[ReaderSpec] = &[
     reader!(Jfs, "jfs", true, jfs::Jfs),
     #[cfg(feature = "qnx6")]
     reader!(Qnx6, "qnx6", true, qnx6::Qnx6),
+    #[cfg(feature = "uboot")]
+    reader!(Uboot, "uboot", true, uboot::Uboot),
+    #[cfg(feature = "trx")]
+    reader!(Trx, "trx", true, trx::Trx),
     // Its superblock may sit at byte 0, overlapping other superblocks'
     // areas, so it yields to every format with a firmer signature.
     #[cfg(feature = "ufs")]
     reader!(Ufs, "ufs", false, ufs::Ufs),
+    // Two-byte magic inside the ext superblock's area, backed by a CRC.
+    #[cfg(feature = "nilfs2")]
+    reader!(Nilfs2, "nilfs2", false, nilfs2::Nilfs2),
     // Two-byte magic at the ext superblock's offset: probed after ext.
     #[cfg(feature = "minix")]
     reader!(Minix, "minix", false, minix::Minix),
