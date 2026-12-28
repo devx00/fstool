@@ -241,6 +241,12 @@ pub enum FsKind {
     /// xar archive (including macOS flat packages), read-only.
     #[cfg(feature = "xar")]
     Xar,
+    /// Android boot, init_boot or vendor_boot image, read-only.
+    #[cfg(feature = "android-boot")]
+    AndroidBoot,
+    /// Android OTA `payload.bin`, read-only: partitions appear as files.
+    #[cfg(feature = "android-payload")]
+    AndroidPayload,
 }
 
 /// The error for a format whose on-disk signature was recognised (or whose
@@ -313,6 +319,15 @@ static READERS: &[ReaderSpec] = &[
     reader!(Deb, "deb", true, archive::deb => Deb),
     #[cfg(feature = "xar")]
     reader!(Xar, "xar", true, archive::xar => Xar),
+    #[cfg(feature = "android-boot")]
+    reader!(AndroidBoot, "android-boot", true, android_boot::AndroidBoot),
+    #[cfg(feature = "android-payload")]
+    reader!(
+        AndroidPayload,
+        "android-payload",
+        true,
+        android_payload::AndroidPayload
+    ),
     #[cfg(feature = "romfs")]
     reader!(Romfs, "romfs", true, romfs::Romfs),
     #[cfg(feature = "wim")]

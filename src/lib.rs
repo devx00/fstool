@@ -83,6 +83,8 @@ compile_error!(
         feature = "nilfs2",
         feature = "jffs2",
         feature = "ubifs",
+        feature = "android-boot",
+        feature = "android-payload",
         feature = "affs",
         feature = "apfs",
         feature = "archive",

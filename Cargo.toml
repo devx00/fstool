@@ -184,6 +184,8 @@ filesystems = [
     "nilfs2",
     "jffs2",
     "ubifs",
+    "android-boot",
+    "android-payload",
     "affs",
     "apfs",
     "archive",
@@ -368,8 +370,8 @@ parallels = ["std", "xml"]
 # UBI volume layer over raw NAND/NOR dumps.
 ubi = ["std"]
 # Android dynamic-partition `super` images and block-based OTA payloads.
-android-super = ["std"]
-android-block-ota = ["std"]
+android-super = ["std", "dep:purecrypto"]
+android-block-ota = ["std", "dep:purecrypto"]
 # Intel HEX, Motorola S-record and TI-TXT encodings of a binary image.
 text-image = ["std"]
 
