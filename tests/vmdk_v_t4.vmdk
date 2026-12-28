@@ -1,0 +1,23 @@
+# Disk DescriptorFile
+version=1
+CID=4f2a7215
+parentCID=ffffffff
+createType="vmfs"
+
+# Extent description
+RW 81920 VMFS "v_t4-flat.vmdk" 0
+
+# The Disk Data Base 
+#DDB
+
+ddb.adapterType = "ide"
+ddb.deletable = "true"
+ddb.encoding = "UTF-8"
+ddb.geometry.cylinders = "81"
+ddb.geometry.heads = "16"
+ddb.geometry.sectors = "63"
+ddb.longContentID = "4cbb0f1dd42a938bf47f1cc2bb2f300a"
+ddb.thinProvisioned = "1"
+ddb.toolsVersion = "2147483647"
+ddb.uuid = "60 00 C2 9d dc 9d 81 29-72 fe af 3e cd 91 94 78"
+ddb.virtualHWVersion = "4"

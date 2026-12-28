@@ -1,0 +1,22 @@
+# Disk DescriptorFile
+version=1
+CID=4f2a7215
+parentCID=ffffffff
+createType="monolithicFlat"
+
+# Extent description
+RW 81920 FLAT "v_t2-flat.vmdk" 0
+
+# The Disk Data Base 
+#DDB
+
+ddb.adapterType = "ide"
+ddb.deletable = "true"
+ddb.encoding = "UTF-8"
+ddb.geometry.cylinders = "81"
+ddb.geometry.heads = "16"
+ddb.geometry.sectors = "63"
+ddb.longContentID = "573071044b9f20e182a258fbbb0371c0"
+ddb.toolsVersion = "2147483647"
+ddb.uuid = "60 00 C2 93 d2 27 aa 78-c5 67 02 22 0a fb bb a1"
+ddb.virtualHWVersion = "4"

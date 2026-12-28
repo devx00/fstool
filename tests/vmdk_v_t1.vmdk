@@ -1,0 +1,22 @@
+# Disk DescriptorFile
+version=1
+CID=4f2a7215
+parentCID=ffffffff
+createType="twoGbMaxExtentSparse"
+
+# Extent description
+RW 81920 SPARSE "v_t1-s001.vmdk"
+
+# The Disk Data Base 
+#DDB
+
+ddb.adapterType = "ide"
+ddb.deletable = "true"
+ddb.encoding = "UTF-8"
+ddb.geometry.cylinders = "81"
+ddb.geometry.heads = "16"
+ddb.geometry.sectors = "63"
+ddb.longContentID = "ee186e599cfbb2560afd05bcbae752af"
+ddb.toolsVersion = "2147483647"
+ddb.uuid = "60 00 C2 94 a0 77 1a a7-2d 6a 10 83 07 df 32 40"
+ddb.virtualHWVersion = "4"

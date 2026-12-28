@@ -1,0 +1,22 @@
+# Disk DescriptorFile
+version=1
+CID=4f2a7215
+parentCID=ffffffff
+createType="twoGbMaxExtentFlat"
+
+# Extent description
+RW 81920 FLAT "v_t3-f001.vmdk" 0
+
+# The Disk Data Base 
+#DDB
+
+ddb.adapterType = "ide"
+ddb.deletable = "true"
+ddb.encoding = "UTF-8"
+ddb.geometry.cylinders = "81"
+ddb.geometry.heads = "16"
+ddb.geometry.sectors = "63"
+ddb.longContentID = "225ca341c54dee87f02feedcbb22b621"
+ddb.toolsVersion = "2147483647"
+ddb.uuid = "60 00 C2 98 2e c4 d8 00-c8 a9 d9 7c 1f ef d2 26"
+ddb.virtualHWVersion = "4"

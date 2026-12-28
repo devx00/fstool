@@ -166,7 +166,7 @@ fn checks_vhdx_redundancy_bounds_and_dirty_log() -> Result<()> {
 
 #[cfg(feature = "vmdk")]
 #[test]
-fn refuses_vmdk_parents_and_reads_across_grain_tables() -> Result<()> {
+fn vmdk_needs_its_parent_and_reads_across_grain_tables() -> Result<()> {
     use fstool::block::VmdkBackend;
     let dir = tempfile::tempdir()?;
     let src = dir.path().join("disk.img");
@@ -184,8 +184,13 @@ fn refuses_vmdk_parents_and_reads_across_grain_tables() -> Result<()> {
     h[off + 10] = b'1';
     fs::write(&dst, &h)?;
     assert!(VmdkBackend::open_read_only(&dst).is_err());
+    // A lost primary grain directory: the redundant one answers.
     h[off + 10] = b'f';
     h[56..64].fill(255);
+    fs::write(&dst, &h)?;
+    VmdkBackend::open_read_only(&dst)?.read_at((32 << 20) - 8, &mut b)?;
+    assert_eq!(b, [7; 16]);
+    h[48..56].fill(255);
     fs::write(&dst, &h)?;
     assert!(VmdkBackend::open_read_only(&dst).is_err());
     Ok(())

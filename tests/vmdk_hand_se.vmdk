@@ -1,0 +1,13 @@
+# Disk DescriptorFile
+version=1
+CID=0000c0d2
+parentCID=4f2a7215
+createType="seSparse"
+parentFileNameHint="v_t4.vmdk"
+# Extent description
+RW 81920 SESPARSE "hand_se-sesparse.vmdk"
+
+# The Disk Data Base
+#DDB
+
+ddb.adapterType = "lsilogic"

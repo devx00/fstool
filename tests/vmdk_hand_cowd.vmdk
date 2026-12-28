@@ -1,0 +1,13 @@
+# Disk DescriptorFile
+version=1
+CID=0000c0d1
+parentCID=4f2a7215
+createType="vmfsSparse"
+parentFileNameHint="v_t4.vmdk"
+# Extent description
+RW 81920 VMFSSPARSE "hand_cowd-delta.vmdk"
+
+# The Disk Data Base
+#DDB
+
+ddb.adapterType = "lsilogic"
