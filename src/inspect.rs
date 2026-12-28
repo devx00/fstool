@@ -172,7 +172,7 @@ pub enum FsKind {
     /// EROFS, read-only uncompressed files.
     #[cfg(feature = "erofs")]
     Erofs,
-    /// Single-device, read-only Btrfs.
+    /// Btrfs, read-only.
     #[cfg(feature = "btrfs")]
     Btrfs,
     /// Linux romfs, read-only.
@@ -595,7 +595,7 @@ pub enum AnyFs {
     /// EROFS, read-only uncompressed files.
     #[cfg(feature = "erofs")]
     Erofs(Box<Erofs>),
-    /// Single-device, read-only Btrfs.
+    /// Btrfs, read-only.
     #[cfg(feature = "btrfs")]
     Btrfs(Box<Btrfs>),
     /// A read-only image reader from the `READERS` table, driven entirely
