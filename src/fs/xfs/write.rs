@@ -564,6 +564,13 @@ impl Xfs {
     /// inobt record (no sparse-inode `holemask`/`count` half-words) is
     /// what the writer emits, so that's what we decode.
     pub fn resume_writes(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        // Realtime files map blocks of another device; the writer would
+        // treat those block numbers as data-device blocks.
+        if self.sb.rblocks != 0 {
+            return Err(crate::Error::Unsupported(
+                "xfs: writing to a volume with a realtime subvolume is not supported".into(),
+            ));
+        }
         let agblocks = self.sb.agblocks;
         let total_blocks = self.sb.dblocks as u32;
         let bs = self.sb.blocksize as u64;
@@ -2375,10 +2382,9 @@ impl Xfs {
         Ok((2u8, 2usize, payload, Some(leaf_fsb)))
     }
 
-    /// Read all extended attributes from an inode's attribute fork.
-    /// Returns an empty map when `core.forkoff == 0` (no attr fork) or
-    /// when the attr fork is empty. Supports shortform (LOCAL) attr
-    /// forks only — extents and B-tree spills surface `Error::Unsupported`.
+    /// Read all extended attributes from an inode's attribute fork, in
+    /// every on-disk form. Returns an empty map when the inode has no
+    /// attribute fork or the fork is empty.
     pub fn read_xattrs(
         &self,
         dev: &mut dyn BlockDevice,
@@ -2391,76 +2397,14 @@ impl Xfs {
     /// Decode this inode's attr fork from its already-read on-disk
     /// bytes + core. Used by both [`read_xattrs`] and the read side of
     /// [`add_xattr`] (so updates round-trip without re-reading the
-    /// inode). Needs `dev` so it can pull leaf-form attr blocks off
-    /// disk when `di_aformat = EXTENTS`.
+    /// inode).
     fn read_xattrs_from_core(
         &self,
         dev: &mut dyn BlockDevice,
         ino_buf: &[u8],
         core: &super::inode::DinodeCore,
     ) -> Result<std::collections::HashMap<String, Vec<u8>>> {
-        if core.forkoff == 0 {
-            return Ok(std::collections::HashMap::new());
-        }
-        let attr_off = (core.forkoff as usize) * 8;
-        let lit_start = core.literal_offset;
-        let attr_start = lit_start + attr_off;
-        let inodesize = self.sb.inodesize as usize;
-        if attr_start >= inodesize {
-            return Ok(std::collections::HashMap::new());
-        }
-        let attr_buf = &ino_buf[attr_start..inodesize.min(ino_buf.len())];
-        // di_aformat=1 ⇒ shortform / LOCAL. The on-disk byte sits at
-        // dinode offset 83 (di_aformat).
-        let aformat = if ino_buf.len() >= 84 { ino_buf[83] } else { 0 };
-        match aformat {
-            1 => super::xattr::decode_shortform(attr_buf),
-            0 => Ok(std::collections::HashMap::new()),
-            2 => {
-                // di_anextents lives at dinode offset 80..82 (BE u16)
-                // per the on-disk xfsprogs layout.
-                let anextents = if ino_buf.len() >= 82 {
-                    u16::from_be_bytes(ino_buf[80..82].try_into().unwrap())
-                } else {
-                    0
-                };
-                if anextents == 0 {
-                    return Ok(std::collections::HashMap::new());
-                }
-                // Decode the attr fork's extent list (packed records,
-                // same shape as data-fork extents).
-                let extents = super::bmbt::decode_extents(attr_buf, anextents as u32)?;
-                // v1 supports a single-block leaf attr fork only.
-                if extents.len() != 1 || extents[0].blockcount != 1 {
-                    return Err(crate::Error::Unsupported(format!(
-                        "xfs: leaf-form xattr fork with {} extents \
-                         (multi-block / node-form deferred)",
-                        extents.len()
-                    )));
-                }
-                let ext = &extents[0];
-                let bs = self.sb.blocksize as usize;
-                let byte = self.fsb_to_byte_xattr(ext.startblock);
-                let mut block = vec![0u8; bs];
-                dev.read_at(byte, &mut block)?;
-                super::xattr_leaf::decode_leaf(&block)
-            }
-            3 => Err(crate::Error::Unsupported(
-                "xfs: btree-format attribute fork not supported on read".into(),
-            )),
-            other => Err(crate::Error::Unsupported(format!(
-                "xfs: unknown attribute-fork format {other}"
-            ))),
-        }
-    }
-
-    /// FSB → byte offset (private mirror of the read-side helper so the
-    /// xattr read path doesn't have to reach into `super` for it).
-    fn fsb_to_byte_xattr(&self, fsb: u64) -> u64 {
-        let ag = fsb >> self.sb.agblklog as u32;
-        let agblk = fsb & ((1u64 << self.sb.agblklog as u32) - 1);
-        ag * (self.sb.agblocks as u64) * (self.sb.blocksize as u64)
-            + agblk * (self.sb.blocksize as u64)
+        Ok(self.attrs_raw(dev, ino_buf, core)?.into_iter().collect())
     }
 
     /// Planning pass for [`flush_writes`](Self::flush_writes): reserve

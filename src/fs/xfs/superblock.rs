@@ -226,9 +226,11 @@ impl Superblock {
                 "xfs: bad inopblog {inopblog} (must be < 16)"
             )));
         }
-        if agblklog >= 64 {
+        // An AG holds at most 2^31 blocks (`sb_agblocks` is 32 bits), and
+        // inode numbers shift by `agblklog + inopblog`.
+        if agblklog > 32 {
             return Err(crate::Error::InvalidImage(format!(
-                "xfs: bad agblklog {agblklog} (must be < 64)"
+                "xfs: bad agblklog {agblklog} (must be <= 32)"
             )));
         }
         // Cap the multi-block directory-block shift so `dir_block_size`
@@ -391,7 +393,9 @@ impl Superblock {
         }
         let ag = self.logstart >> self.agblklog as u32;
         let agblk = self.logstart & ((1u64 << self.agblklog as u32) - 1);
-        ag * (self.agblocks as u64) * (self.blocksize as u64) + agblk * (self.blocksize as u64)
+        ag.saturating_mul(self.agblocks as u64)
+            .saturating_mul(self.blocksize as u64)
+            .saturating_add(agblk.saturating_mul(self.blocksize as u64))
     }
 
     /// Byte size of the internal log: `sb_logblocks * sb_blocksize`.

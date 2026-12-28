@@ -997,13 +997,9 @@ mod tests {
         let opts = FormatOpts::default();
         let xfs = format(&mut dev, &opts).unwrap();
         let entries = xfs.list_path(&mut dev, "/").unwrap();
-        // Empty directory after format: list_path surfaces "." and ".."
-        // verbatim from block-format directories, so a fresh root has
-        // exactly those two entries and no others.
-        assert_eq!(entries.len(), 2);
-        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-        assert!(names.contains(&"."));
-        assert!(names.contains(&".."));
+        // Empty directory after format: the block-format root holds only
+        // "." and "..", which a listing never shows.
+        assert!(entries.is_empty());
     }
 
     #[test]
@@ -1021,14 +1017,7 @@ mod tests {
         drop(xfs);
         // Re-open and confirm a clean, empty root.
         let reopened = Xfs::open(&mut dev).unwrap();
-        let names: Vec<String> = reopened
-            .list_path(&mut dev, "/")
-            .unwrap()
-            .into_iter()
-            .map(|e| e.name)
-            .collect();
-        assert!(names.contains(&".".to_string()));
-        assert!(names.contains(&"..".to_string()));
+        assert!(reopened.list_path(&mut dev, "/").unwrap().is_empty());
     }
 
     #[test]

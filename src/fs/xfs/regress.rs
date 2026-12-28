@@ -665,7 +665,8 @@ fn patch_sb_incompat(dev: &mut MemoryBackend, add: u32) {
 
 /// Rewrite one inode's extent counters in the NREXT64 layout —
 /// `di_big_nextents` (__be64 @ 24) and `di_big_anextents` (__be32 @ 76)
-/// — the way an `mkfs.xfs -m nrext64=1` image would have them.
+/// — and set `XFS_DIFLAG2_NREXT64`, the way an `mkfs.xfs -i nrext64=1`
+/// image would have them.
 fn patch_inode_to_nrext64(xfs: &Xfs, dev: &mut MemoryBackend, ino: u64) {
     let off = xfs.ino_byte_offset(ino).unwrap();
     let mut buf = vec![0u8; xfs.inode_size() as usize];
@@ -675,6 +676,9 @@ fn patch_inode_to_nrext64(xfs: &Xfs, dev: &mut MemoryBackend, ino: u64) {
     buf[24..32].copy_from_slice(&(nextents as u64).to_be_bytes());
     buf[76..80].copy_from_slice(&(anextents as u32).to_be_bytes());
     buf[80..82].copy_from_slice(&0u16.to_be_bytes());
+    let flags2 =
+        u64::from_be_bytes(buf[120..128].try_into().unwrap()) | super::inode::XFS_DIFLAG2_NREXT64;
+    buf[120..128].copy_from_slice(&flags2.to_be_bytes());
     super::inode::stamp_v3_inode_crc(&mut buf);
     dev.write_at(off, &buf).unwrap();
 }

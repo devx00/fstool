@@ -1,14 +1,19 @@
-//! XFS — read-only support.
+//! XFS — reader for v4 and v5 volumes, plus a writer for volumes this
+//! crate formats.
 //!
-//! Implements enough of XFS v4/v5 to inspect the volume and stream files
-//! out of it: the superblock, inodes with the v3 (CRC) and v2 cores,
-//! shortform / block / leaf / node directories, single-level B-tree
-//! (`BTREE` di_format) directories (deeper trees surface
-//! `Error::Unsupported`), the linear extent list and B-tree extent maps
-//! (`BTREE` di_format) for regular files, and both inline and remote
-//! symlinks. Realtime files, encryption, reverse-mapping btrees, and the
-//! journal are out of scope — encountering any of them returns
-//! `Error::Unsupported` with a message naming the feature.
+//! The read path covers the superblock; v1, v2 and v3 inodes (bigtime,
+//! per-inode 64-bit extent counters, project ids); data and attribute
+//! forks in local, extent-list and B-tree form of any depth;
+//! directories in shortform, block, leaf and node form, with and without
+//! the file-type byte and with multi-block directory blocks; extended
+//! attributes in shortform, leaf and node form with local and remote
+//! values; inline and remote symlinks; holes, shared (reflink) and
+//! unwritten extents. The layouts are described in `read.rs`.
+//!
+//! A volume with a realtime subvolume opens normally; only a file whose
+//! data lives on the realtime device (which a single image does not
+//! contain) is refused, with `Error::Unsupported`, when it is opened.
+//! The reader does not replay a dirty log.
 //!
 //! ## Inode-number arithmetic
 //!
@@ -41,6 +46,7 @@ pub mod dir_build;
 pub mod format;
 pub mod inode;
 pub mod journal;
+mod read;
 pub mod rw;
 pub mod size_plan;
 pub mod superblock;
@@ -53,6 +59,7 @@ pub mod xattr_leaf;
 mod regress;
 
 pub use format::{FormatOpts, format};
+pub use read::XfsStat;
 pub use write::{DeviceKind, EntryMeta, WriteState};
 
 use crate::Result;
@@ -217,12 +224,8 @@ impl Xfs {
         // "Incompat" means a reader without support for the bit cannot
         // interpret the metadata; refuse rather than misread it.
         sb.check_incompat()?;
-        // Refuse exotic configurations that would silently break reads.
-        if sb.rblocks != 0 {
-            return Err(crate::Error::Unsupported(
-                "xfs: realtime subvolume not supported".into(),
-            ));
-        }
+        // A realtime subvolume lives on another device: files on it are
+        // refused one by one (`open_file_reader`), not the whole volume.
         Ok(Self {
             sb,
             write_state: None,
@@ -406,11 +409,15 @@ impl Xfs {
         if let Some(ino) = self.pending_child_ino(dir_ino, part) {
             return Ok(ino);
         }
-        let dir_entries = self.read_dir_entries(dev, buf, core)?;
-        dir_entries
+        if part == ".." && core.format == DiFormat::Local {
+            return self.shortform_parent(buf, core);
+        }
+        // Names are bytes on disk; a listing shows non-UTF-8 ones
+        // lossily, so accept that spelling too.
+        self.dir_raw(dev, buf, core)?
             .iter()
-            .find(|e| e.name == part)
-            .map(|found| found.inumber)
+            .find(|e| e.name == part.as_bytes() || String::from_utf8_lossy(&e.name) == part)
+            .map(|found| found.ino)
             .ok_or_else(|| {
                 crate::Error::InvalidArgument(format!("xfs: no such entry {part:?} under {path:?}"))
             })
@@ -470,173 +477,16 @@ impl Xfs {
             .saturating_add(agblk.saturating_mul(self.sb.blocksize as u64))
     }
 
-    /// Read the extent list for a file/dir inode. Returns the decoded
-    /// extents regardless of whether the inode is `EXTENTS` (inline list)
-    /// or `BTREE` (walked tree). Other formats are an error.
+    /// Read the data-fork extent list of a file/dir inode, whether the
+    /// fork is `EXTENTS` (inline list) or `BTREE` (walked tree of any
+    /// depth). Other formats are an error.
     fn read_extent_list(
         &self,
         dev: &mut dyn BlockDevice,
         ino_buf: &[u8],
         core: &DinodeCore,
     ) -> Result<Vec<Extent>> {
-        let lit = core.literal_area(ino_buf, self.sb.inodesize as usize);
-        match core.format {
-            DiFormat::Extents => bmbt::decode_extents(lit, core.nextents),
-            DiFormat::Btree => {
-                let layout = self.bmbt_layout();
-                bmbt::walk_btree(dev, &layout, lit)
-            }
-            other => Err(crate::Error::InvalidArgument(format!(
-                "xfs: extent list requested for non-extent inode (format={other:?})"
-            ))),
-        }
-    }
-
-    /// Read every directory data/block referenced by a directory inode's
-    /// extent list (block + leaf format directories), parse each one, and
-    /// return the concatenated list of entries. Skips the leaf index block
-    /// at logical offset >= `XFS_DIR2_LEAF_OFFSET / dirblksize`.
-    fn read_extent_dir_entries(
-        &self,
-        dev: &mut dyn BlockDevice,
-        ino_buf: &[u8],
-        core: &DinodeCore,
-    ) -> Result<Vec<DataEntry>> {
-        let extents = self.read_extent_list(dev, ino_buf, core)?;
-        self.decode_dir_entries_from_extents(dev, &extents)
-    }
-
-    /// Walk a `di_format == BTREE` directory inode: decode its bmbt
-    /// root via [`bmbt::read_btree_dir_extents`] (any depth), then
-    /// enumerate every data block the resulting extent list covers
-    /// using the same decoder as the `block` / `leaf` paths.
-    fn read_btree_dir_entries(
-        &self,
-        dev: &mut dyn BlockDevice,
-        ino_buf: &[u8],
-        core: &DinodeCore,
-    ) -> Result<Vec<DataEntry>> {
-        let lit = core.literal_area(ino_buf, self.sb.inodesize as usize);
-        let layout = self.bmbt_layout();
-        let extents = bmbt::read_btree_dir_extents(dev, &layout, lit)?;
-        self.decode_dir_entries_from_extents(dev, &extents)
-    }
-
-    /// Shared back-end for [`read_extent_dir_entries`] and
-    /// [`read_btree_dir_entries`]. Given an extent list (in `dir-FSB`
-    /// units), decide between block-format (single dir block carrying
-    /// data + a trailing leaf array) and data-block iteration (leaf /
-    /// node / btree formats), then decode every data block.
-    fn decode_dir_entries_from_extents(
-        &self,
-        dev: &mut dyn BlockDevice,
-        extents: &[Extent],
-    ) -> Result<Vec<DataEntry>> {
-        // First, read logical block 0 to decide between block- and leaf-
-        // format. Block format: a single dir block, contains both data
-        // records and a trailing leaf-entry array.
-        if extents.is_empty() {
-            return Ok(Vec::new());
-        }
-        let dir_block_size = self.sb.dir_block_size() as u64;
-        let fs_blocks_per_dir_block = (dir_block_size / self.sb.blocksize as u64).max(1);
-        // Logical address of the leaf block in a leaf-format directory.
-        // The kernel uses 32 GiB / dir_block_size; convert to FS-block units
-        // since extents are stored in FS-block units.
-        let leaf_dir_block_addr_fsblk = dir::XFS_DIR2_LEAF_FIRSTDB_BYTES / self.sb.blocksize as u64;
-
-        // Every data-block lookup below goes through one indexed map
-        // instead of a linear extent scan per block.
-        let map = ExtentMap::new(extents);
-        // Read the very first block to peek at the magic.
-        let first = self.read_dir_block_at_logical(dev, &map, 0, dir_block_size as usize)?;
-        let is_v5 = self.sb.is_v5();
-        if dir::is_block_format(&first)? {
-            // Block format: a single directory block.
-            return dir::decode_block_dir(&first, is_v5);
-        }
-        // Leaf or node format: walk every distinct directory-block-aligned
-        // logical address that some extent covers (capped at the leaf-
-        // offset boundary, which separates the data-block address range
-        // from the leaf-index / free-index ranges).
-        //
-        // Iterate the extents directly rather than scanning every logical
-        // block from 0 up to the (attacker-influenced) maximum: that upper
-        // bound can reach 32 GiB / blocksize ≈ 67M, and an O(num_extents)
-        // membership test per block makes it quadratic CPU-DoS. Here we only
-        // touch blocks an extent actually covers. To preserve the previous
-        // ascending logical-block iteration order (and thus identical output
-        // ordering for valid directories), collect the directory-block-
-        // aligned logical addresses, sort/dedup them, then decode in order.
-        let mut out = Vec::new();
-        let mut dir_blocks: Vec<u64> = Vec::new();
-        for e in extents {
-            // Clamp this extent's covered range to the data-block address
-            // region [0, leaf_dir_block_addr_fsblk); leaf/node/free index
-            // blocks live at or above that boundary and are skipped.
-            let start = e.offset;
-            let end = (e.offset + e.blockcount as u64).min(leaf_dir_block_addr_fsblk);
-            if start >= end {
-                continue;
-            }
-            // Step over directory-block-aligned addresses. Align the first
-            // address down to a directory-block boundary so multi-FS-block
-            // dir blocks are visited once at their base logical address.
-            let mut lblk = start - (start % fs_blocks_per_dir_block);
-            while lblk < end {
-                if lblk >= start {
-                    dir_blocks.push(lblk);
-                }
-                lblk += fs_blocks_per_dir_block;
-            }
-        }
-        dir_blocks.sort_unstable();
-        dir_blocks.dedup();
-        let dbs = dir_block_size as usize;
-        let mut first = Some(first);
-        let mut batch: Vec<u8> = Vec::new();
-        let mut idx = 0;
-        while idx < dir_blocks.len() {
-            let lblk = dir_blocks[idx];
-            // Consecutive data blocks inside one extent are physically
-            // contiguous: fetch up to `DIR_READ_BATCH` of them per device
-            // read instead of one read each.
-            let n = self.dir_batch_len(&map, &dir_blocks[idx..], fs_blocks_per_dir_block);
-            if n > 1 {
-                let ext = map.find(lblk).expect("dir_batch_len checked coverage");
-                let phys = self.fsb_to_byte(ext.startblock + (lblk - ext.offset));
-                batch.resize(n * dbs, 0);
-                dev.read_at(phys, &mut batch)?;
-                for block in batch.chunks_exact(dbs) {
-                    Self::decode_data_block_into(block, is_v5, &mut out)?;
-                }
-                idx += n;
-                continue;
-            }
-            let block = match first.take() {
-                Some(b) if lblk == 0 => b,
-                _ => self.read_dir_block_at_logical(dev, &map, lblk, dbs)?,
-            };
-            Self::decode_data_block_into(&block, is_v5, &mut out)?;
-            idx += 1;
-        }
-        Ok(out)
-    }
-
-    /// Decode one leaf/node-format directory block's entries into `out`
-    /// if it is a data block.
-    fn decode_data_block_into(block: &[u8], is_v5: bool, out: &mut Vec<DataEntry>) -> Result<()> {
-        if block.len() >= 4 {
-            let magic = u32::from_be_bytes(block[0..4].try_into().unwrap());
-            if magic == dir::XFS_DIR3_DATA_MAGIC || magic == dir::XFS_DIR2_DATA_MAGIC {
-                let mut entries = dir::decode_data_block(block, is_v5)?;
-                out.append(&mut entries);
-            }
-            // Other magics (block / leaf / node / free) are either
-            // skipped (leaf/node/free are pure index) or impossible
-            // here (block-format was handled above).
-        }
-        Ok(())
+        self.fork_extents(dev, ino_buf, core, read::Fork::Data)
     }
 
     /// How many of the (ascending) directory blocks at the head of
@@ -821,66 +671,64 @@ impl Xfs {
         Ok(None)
     }
 
-    /// Read a directory's entries given the inode's bytes + core. Handles
-    /// shortform (local), block, leaf, and node format directories.
-    /// Returns `Error::Unsupported` for the `BTREE` di_format.
+    /// Read a directory's entries given the inode's bytes + core, in
+    /// every directory form. Entries are as stored: block-based
+    /// directories include their "." and ".." records, shortform ones
+    /// have none. Non-UTF-8 names are converted lossily.
     fn read_dir_entries(
         &self,
         dev: &mut dyn BlockDevice,
         ino_buf: &[u8],
         core: &DinodeCore,
     ) -> Result<Vec<DataEntry>> {
-        if !core.is_dir() {
-            return Err(crate::Error::InvalidArgument(
-                "xfs: target is not a directory".into(),
-            ));
-        }
-        match core.format {
-            DiFormat::Local => {
-                let lit = core.literal_area(ino_buf, self.sb.inodesize as usize);
-                let has_ftype = core.version >= 3;
-                let (_parent, entries) = dir::decode_shortform(lit, has_ftype)?;
-                // Promote ShortformEntry → DataEntry (identical fields).
-                Ok(entries
-                    .into_iter()
-                    .map(|e| DataEntry {
-                        name: e.name,
-                        inumber: e.inumber,
-                        ftype: e.ftype,
-                    })
-                    .collect())
-            }
-            DiFormat::Extents => self.read_extent_dir_entries(dev, ino_buf, core),
-            // BTREE-format directories — the inode-fork holds a bmbt root
-            // (same shape as for files); leaves still contain XDD3/XDB3
-            // data blocks plus a LEAFN / NODE index above the
-            // XFS_DIR2_LEAF_OFFSET boundary. The reader walks the bmbt
-            // through arbitrary depth (root → internal → leaves) and
-            // returns the union of data-fork extents.
-            DiFormat::Btree => self.read_btree_dir_entries(dev, ino_buf, core),
-            DiFormat::Dev => Err(crate::Error::InvalidImage(
-                "xfs: directory inode has di_format=dev".into(),
-            )),
-            DiFormat::Unknown(b) => Err(crate::Error::Unsupported(format!(
-                "xfs: directory inode has unknown di_format {b}"
-            ))),
-        }
+        Ok(self
+            .dir_raw(dev, ino_buf, core)?
+            .into_iter()
+            .map(|e| DataEntry {
+                name: String::from_utf8_lossy(&e.name).into_owned(),
+                inumber: e.ino,
+                ftype: e.ftype,
+            })
+            .collect())
     }
 
     /// List the entries of a directory by absolute path. `/` resolves to
-    /// the root directory.
+    /// the root directory. "." and ".." are never listed, whatever the
+    /// directory's on-disk form. A name that is not UTF-8 is shown with
+    /// U+FFFD replacements and can be looked up by that spelling.
     pub fn list_path(
         &self,
         dev: &mut dyn BlockDevice,
         path: &str,
     ) -> Result<Vec<crate::fs::DirEntry>> {
         let (_ino, buf, core) = self.resolve_path(dev, path)?;
-        let entries = self.read_dir_entries(dev, &buf, &core)?;
-        Ok(dir::data_entries_to_generic(&entries))
+        let raw = self.dir_raw(dev, &buf, &core)?;
+        let mut out = Vec::with_capacity(raw.len());
+        for e in raw {
+            if e.name == b"." || e.name == b".." {
+                continue;
+            }
+            let mut kind = dir::ftype_to_kind(e.ftype);
+            // Volumes without the ftype feature record no type in the
+            // entry; the inode has it.
+            if matches!(kind, crate::fs::EntryKind::Unknown)
+                && let Ok((_, child)) = self.read_inode(dev, e.ino)
+            {
+                kind = kind_of_mode(child.mode);
+            }
+            out.push(crate::fs::DirEntry {
+                name: String::from_utf8_lossy(&e.name).into_owned(),
+                // The generic field is 32 bits; `stat_path` has all 64.
+                inode: e.ino as u32,
+                kind,
+                size: 0,
+            });
+        }
+        Ok(out)
     }
 
-    /// Read the target of a symlink at an absolute path. Supports both
-    /// inline (local) and remote (extent-list) symlink targets.
+    /// Read the target of a symlink at an absolute path: inline, or
+    /// remote with the data fork in extent or B-tree form.
     pub fn read_symlink(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<String> {
         let (_ino, buf, core) = self.resolve_path(dev, path)?;
         if !core.is_symlink() {
@@ -888,29 +736,65 @@ impl Xfs {
                 "xfs: {path:?} is not a symlink"
             )));
         }
-        match core.format {
-            DiFormat::Local => {
-                let lit = core.literal_area(&buf, self.sb.inodesize as usize);
-                symlink::decode_local(lit, core.size)
-            }
-            DiFormat::Extents => {
-                let extents = self.read_extent_list(dev, &buf, &core)?;
-                let layout = self.bmbt_layout();
-                symlink::decode_remote(dev, &layout, &extents, core.size)
-            }
-            DiFormat::Btree => Err(crate::Error::Unsupported(
-                "xfs: B-tree (di_format=BTREE) symlinks not implemented".into(),
-            )),
-            DiFormat::Dev => Err(crate::Error::InvalidArgument(
-                "xfs: symlink inode with di_format=dev".into(),
-            )),
-            DiFormat::Unknown(b) => Err(crate::Error::Unsupported(format!(
-                "xfs: symlink inode with unknown di_format {b}"
-            ))),
+        let target = self.symlink_raw(dev, &buf, &core)?;
+        Ok(String::from_utf8_lossy(&target).into_owned())
+    }
+
+    /// Full inode status of an absolute path: what [`crate::fs::FileAttrs`]
+    /// has no room for — the 64-bit inode number, project id, signed
+    /// 64-bit timestamps with nanoseconds, creation time, flags.
+    pub fn stat_path(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<XfsStat> {
+        let (ino, buf, core) = self.resolve_path(dev, path)?;
+        Ok(self.stat_of(ino, &buf, &core))
+    }
+
+    /// Extended attributes of an absolute path (the path itself, never
+    /// a symlink's target), names prefixed with their namespace:
+    /// `user.`, `trusted.`, `security.`.
+    pub fn xattrs(
+        &self,
+        dev: &mut dyn BlockDevice,
+        path: &str,
+    ) -> Result<Vec<crate::fs::XattrPair>> {
+        let (_ino, buf, core) = self.resolve_path(dev, path)?;
+        Ok(self
+            .attrs_raw(dev, &buf, &core)?
+            .into_iter()
+            .map(|(name, value)| crate::fs::XattrPair { name, value })
+            .collect())
+    }
+
+    /// Capacity counters from the on-disk superblock. They are exact
+    /// after a clean unmount.
+    pub fn stats(&self, dev: &mut dyn BlockDevice) -> Result<crate::fs::StatFs> {
+        self.stat_fs(dev)
+    }
+
+    /// Generic attributes of a decoded inode.
+    fn file_attrs(&self, ino: u64, ino_buf: &[u8], core: &DinodeCore) -> crate::fs::FileAttrs {
+        crate::fs::FileAttrs {
+            kind: kind_of_mode(core.mode),
+            mode: core.mode & 0o7777,
+            uid: core.uid,
+            gid: core.gid,
+            size: core.size,
+            // `di_nblocks` counts FS blocks of both forks.
+            blocks: core
+                .nblocks
+                .saturating_mul(u64::from(self.sb.blocksize / 512)),
+            nlink: core.nlink,
+            // `FileAttrs` carries 32-bit Unix seconds; clamp rather
+            // than wrap for a pre-1970 or post-2106 bigtime stamp.
+            atime: clamp_secs_u32(core.atime.sec),
+            mtime: clamp_secs_u32(core.mtime.sec),
+            ctime: clamp_secs_u32(core.ctime.sec),
+            rdev: self.dinode_rdev(ino_buf, core),
+            inode: ino as u32,
         }
     }
 
-    /// Open a regular file by absolute path for streaming reads.
+    /// Open a regular file by absolute path for streaming reads. Holes
+    /// and unwritten (preallocated) extents read as zeros.
     pub fn open_file_reader<'a>(
         &self,
         dev: &'a mut dyn BlockDevice,
@@ -922,63 +806,53 @@ impl Xfs {
                 "xfs: {path:?} is not a regular file"
             )));
         }
-        match core.format {
-            DiFormat::Extents | DiFormat::Btree => {
-                let extents = self.read_extent_list(dev, &buf, &core)?;
-                for e in &extents {
-                    if e.unwritten {
-                        return Err(crate::Error::Unsupported(
-                            "xfs: unwritten extents not supported in read path".into(),
-                        ));
-                    }
-                }
-                let layout = self.bmbt_layout();
-                let extents_sorted = ExtentMap::new(&extents).sorted;
-                Ok(XfsFileReader {
-                    dev,
-                    extents,
-                    extents_sorted,
-                    blocksize: self.sb.blocksize as u64,
-                    agblocks: self.sb.agblocks as u64,
-                    agblklog: self.sb.agblklog,
-                    size: core.size,
-                    pos: 0,
-                    inline: None,
-                    _layout: layout,
-                })
-            }
+        if core.flags & read::XFS_DIFLAG_REALTIME != 0 {
+            return Err(crate::Error::Unsupported(format!(
+                "xfs: {path:?} is a realtime file: its data is on the realtime device, \
+                 which this image does not contain"
+            )));
+        }
+        let (extents, inline) = match core.format {
+            DiFormat::Extents | DiFormat::Btree => (self.read_extent_list(dev, &buf, &core)?, None),
             DiFormat::Local => {
                 // Tiny files stored entirely in the inode literal area.
-                // The file's bytes are the first `size` bytes of the literal.
                 let lit = core.literal_area(&buf, self.sb.inodesize as usize);
-                if (core.size as usize) > lit.len() {
-                    return Err(crate::Error::InvalidImage(format!(
-                        "xfs: local-format file claims size {} > literal area {}",
-                        core.size,
-                        lit.len()
-                    )));
-                }
-                let data = lit[..core.size as usize].to_vec();
-                Ok(XfsFileReader {
-                    dev,
-                    extents: Vec::new(),
-                    extents_sorted: true,
-                    blocksize: self.sb.blocksize as u64,
-                    agblocks: self.sb.agblocks as u64,
-                    agblklog: self.sb.agblklog,
-                    size: core.size,
-                    pos: 0,
-                    inline: Some(data),
-                    _layout: self.bmbt_layout(),
-                })
+                let data = usize::try_from(core.size)
+                    .ok()
+                    .and_then(|n| lit.get(..n))
+                    .ok_or_else(|| {
+                        crate::Error::InvalidImage(format!(
+                            "xfs: local-format file claims size {} > literal area {}",
+                            core.size,
+                            lit.len()
+                        ))
+                    })?;
+                (Vec::new(), Some(data.to_vec()))
             }
-            DiFormat::Dev => Err(crate::Error::InvalidArgument(
-                "xfs: device-special inode has no file data".into(),
-            )),
-            DiFormat::Unknown(b) => Err(crate::Error::Unsupported(format!(
-                "xfs: file inode has unknown di_format {b}"
-            ))),
-        }
+            DiFormat::Dev => {
+                return Err(crate::Error::InvalidArgument(
+                    "xfs: device-special inode has no file data".into(),
+                ));
+            }
+            DiFormat::Unknown(b) => {
+                return Err(crate::Error::Unsupported(format!(
+                    "xfs: file inode has unknown di_format {b}"
+                )));
+            }
+        };
+        let extents_sorted = ExtentMap::new(&extents).sorted;
+        Ok(XfsFileReader {
+            dev,
+            extents,
+            extents_sorted,
+            blocksize: self.sb.blocksize as u64,
+            agblocks: self.sb.agblocks as u64,
+            agblklog: self.sb.agblklog,
+            size: core.size,
+            pos: 0,
+            inline,
+            _layout: self.bmbt_layout(),
+        })
     }
 }
 
@@ -1055,11 +929,17 @@ impl<'a> std::io::Read for XfsFileReader<'a> {
                 let extent_blocks_left = e.offset + e.blockcount as u64 - pos_blk;
                 let extent_bytes_left = extent_blocks_left * self.blocksize - pos_off;
                 let to_read = (n as u64).min(extent_bytes_left) as usize;
-                let phys_fsb = e.startblock + (pos_blk - e.offset);
-                let phys_byte = self.fsb_to_byte(phys_fsb) + pos_off;
-                self.dev
-                    .read_at(phys_byte, &mut buf[..to_read])
-                    .map_err(std::io::Error::other)?;
+                if e.unwritten {
+                    // Preallocated but never written: the blocks hold
+                    // stale data and the file reads as zeros.
+                    buf[..to_read].fill(0);
+                } else {
+                    let phys_fsb = e.startblock.saturating_add(pos_blk - e.offset);
+                    let phys_byte = self.fsb_to_byte(phys_fsb).saturating_add(pos_off);
+                    self.dev
+                        .read_at(phys_byte, &mut buf[..to_read])
+                        .map_err(std::io::Error::other)?;
+                }
                 to_read
             }
             None => {
@@ -1125,6 +1005,21 @@ pub fn probe(dev: &mut dyn BlockDevice) -> Result<bool> {
 /// outside that range; saturate instead of wrapping.
 fn clamp_secs_u32(sec: i64) -> u32 {
     sec.clamp(0, u32::MAX as i64) as u32
+}
+
+/// Entry kind for the file-type bits of `di_mode`.
+fn kind_of_mode(mode: u16) -> crate::fs::EntryKind {
+    use crate::fs::EntryKind;
+    match mode & inode::S_IFMT {
+        inode::S_IFREG => EntryKind::Regular,
+        inode::S_IFDIR => EntryKind::Dir,
+        inode::S_IFLNK => EntryKind::Symlink,
+        inode::S_IFCHR => EntryKind::Char,
+        inode::S_IFBLK => EntryKind::Block,
+        inode::S_IFIFO => EntryKind::Fifo,
+        inode::S_IFSOCK => EntryKind::Socket,
+        _ => EntryKind::Unknown,
+    }
 }
 
 fn split_path(path: &str) -> Vec<&str> {
@@ -1315,37 +1210,26 @@ impl crate::fs::Filesystem for Xfs {
         dev: &mut dyn BlockDevice,
         path: &std::path::Path,
     ) -> Result<crate::fs::FileAttrs> {
-        use crate::fs::xfs::inode as xi;
         let s = path
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("xfs: non-UTF-8 path".into()))?;
         let (ino, ino_buf, core) = self.resolve_path(dev, s)?;
-        let kind = match core.mode & xi::S_IFMT {
-            xi::S_IFREG => crate::fs::EntryKind::Regular,
-            xi::S_IFDIR => crate::fs::EntryKind::Dir,
-            xi::S_IFLNK => crate::fs::EntryKind::Symlink,
-            xi::S_IFCHR => crate::fs::EntryKind::Char,
-            xi::S_IFBLK => crate::fs::EntryKind::Block,
-            0o010_000 => crate::fs::EntryKind::Fifo,
-            0o140_000 => crate::fs::EntryKind::Socket,
-            _ => crate::fs::EntryKind::Regular,
-        };
-        Ok(crate::fs::FileAttrs {
-            kind,
-            mode: core.mode & 0o7777,
-            uid: core.uid,
-            gid: core.gid,
-            size: core.size,
-            blocks: core.size.div_ceil(512),
-            nlink: core.nlink,
-            // `FileAttrs` carries 32-bit Unix seconds; clamp rather
-            // than wrap for a pre-1970 or post-2106 bigtime stamp.
-            atime: clamp_secs_u32(core.atime.sec),
-            mtime: clamp_secs_u32(core.mtime.sec),
-            ctime: clamp_secs_u32(core.ctime.sec),
-            rdev: self.dinode_rdev(&ino_buf, &core),
-            inode: ino as u32,
-        })
+        Ok(self.file_attrs(ino, &ino_buf, &core))
+    }
+
+    fn list_xattrs(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &std::path::Path,
+    ) -> Result<Vec<crate::fs::XattrPair>> {
+        let s = path
+            .to_str()
+            .ok_or_else(|| crate::Error::InvalidArgument("xfs: non-UTF-8 path".into()))?;
+        self.xattrs(dev, s)
+    }
+
+    fn statfs(&mut self, dev: &mut dyn BlockDevice) -> Result<crate::fs::StatFs> {
+        self.stats(dev)
     }
 
     fn set_attrs(
@@ -1435,7 +1319,7 @@ mod tests {
         let inopblock = (blocksize as u16) / inodesize;
         let dblocks = (agblocks as u64) * (agcount as u64);
         let rootino = 128u64;
-        let buf = superblock::synth_sb_for_tests(
+        let mut buf = superblock::synth_sb_for_tests(
             blocksize,
             dblocks,
             agblocks,
@@ -1445,6 +1329,8 @@ mod tests {
             rootino,
             superblock::XFS_SB_VERSION_5,
         );
+        // v5 directory entries carry the file-type byte.
+        buf[216..220].copy_from_slice(&superblock::XFS_SB_FEAT_INCOMPAT_FTYPE.to_be_bytes());
         let total = dblocks * (blocksize as u64);
         let mut dev = MemoryBackend::new(total);
         dev.write_at(0, &buf).unwrap();
@@ -1721,13 +1607,12 @@ mod tests {
         // ----- Step 4: list and validate. -----
         let xfs = Xfs::open(&mut dev).unwrap();
         let listed = xfs.list_path(&mut dev, "/").unwrap();
-        // encode_v5_block_dir injects synthetic "." and "..", so the
-        // dir block has 4 entries total.
+        // encode_v5_block_dir injects "." and "..", which a listing
+        // leaves out.
         let names: Vec<&str> = listed.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
         assert!(names.contains(&"alpha"), "missing 'alpha' in {names:?}");
         assert!(names.contains(&"beta"), "missing 'beta' in {names:?}");
-        assert!(names.contains(&"."), "missing '.' in {names:?}");
-        assert!(names.contains(&".."), "missing '..' in {names:?}");
         let alpha = listed.iter().find(|e| e.name == "alpha").unwrap();
         assert_eq!(alpha.inode, 300);
         assert_eq!(alpha.kind, crate::fs::EntryKind::Regular);
@@ -1886,17 +1771,10 @@ mod tests {
         // List and validate.
         let xfs = Xfs::open(&mut dev).unwrap();
         let listed = xfs.list_path(&mut dev, "/").unwrap();
-        // Must surface every user entry plus "." and "..".
-        assert!(
-            listed.len() >= all_user.len() + 2,
-            "expected >= {} entries, got {}",
-            all_user.len() + 2,
-            listed.len()
-        );
+        // Must surface every user entry, and no "." / "..".
+        assert_eq!(listed.len(), all_user.len());
         let names: std::collections::HashSet<&str> =
             listed.iter().map(|e| e.name.as_str()).collect();
-        assert!(names.contains("."), "missing '.'");
-        assert!(names.contains(".."), "missing '..'");
         for (name, _, _) in &all_user {
             assert!(names.contains(name.as_str()), "missing user entry {name:?}");
         }

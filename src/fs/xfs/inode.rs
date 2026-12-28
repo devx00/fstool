@@ -46,7 +46,8 @@
 //! ```
 //!
 //! Two literal-area sizes are common:
-//! - v2 (256-byte) inode: core = 96 bytes (no v3 extension), literal area = 160 bytes.
+//! - v1 / v2 (256-byte) inode: core = 96 bytes plus `di_next_unlinked`, so the
+//!   literal area starts at byte 100 and is 156 bytes long.
 //! - v3 (512-byte) inode: core = 176 bytes, literal area = 336 bytes.
 //!
 //! `di_forkoff` (when non-zero) measures, in 8-byte units, where the
@@ -124,6 +125,12 @@ const NSEC_PER_SEC: u64 = 1_000_000_000;
 
 /// `di_flags2` bit: this inode's timestamps use the bigtime encoding.
 pub const XFS_DIFLAG2_BIGTIME: u64 = 0x8;
+
+/// `di_flags2` bit: this inode stores its extent counters in the wide
+/// (`di_big_nextents` / `di_big_anextents`) layout. An inode on an
+/// NREXT64 volume that predates the feature keeps the narrow layout, so
+/// the superblock bit alone does not decide.
+pub const XFS_DIFLAG2_NREXT64: u64 = 0x10;
 
 /// A decoded inode timestamp: seconds since the Unix epoch plus a
 /// nanosecond remainder.
@@ -215,10 +222,14 @@ pub struct DinodeCore {
     /// `di_flags2` (v3 only; 0 on v2 inodes). Carries REFLINK / BIGTIME /
     /// COWEXTSIZE / DAX.
     pub flags2: u64,
+    /// Project id (`di_projid_hi:di_projid_lo`); 0 on a v1 inode.
+    pub projid: u32,
+    /// `di_crtime` — creation time, v3 inodes only.
+    pub crtime: Option<XfsTimestamp>,
     /// v3 (CRC) only: self-reference inode number.
     pub di_ino: Option<u64>,
     /// Byte offset within the inode where the data-fork literal area begins.
-    /// 96 for v2 inodes, 176 for v3 inodes.
+    /// 100 for v1 / v2 inodes (after `di_next_unlinked`), 176 for v3 inodes.
     pub literal_offset: usize,
 }
 
@@ -233,8 +244,9 @@ impl DinodeCore {
 
     /// Decode the core. `buf` must be at least `inodesize` bytes.
     ///
-    /// `nrext64` is the volume's `XFS_SB_FEAT_INCOMPAT_NREXT64` state,
-    /// which moves the extent counters inside `xfs_dinode`:
+    /// `nrext64` is the volume's `XFS_SB_FEAT_INCOMPAT_NREXT64` state.
+    /// On such a volume an inode whose `di_flags2` carries
+    /// `XFS_DIFLAG2_NREXT64` keeps its extent counters elsewhere:
     ///
     /// ```text
     ///                     without NREXT64          with NREXT64
@@ -245,7 +257,7 @@ impl DinodeCore {
     ///
     /// Timestamps follow `di_flags2 & XFS_DIFLAG2_BIGTIME` per inode.
     pub fn decode_with(buf: &[u8], nrext64: bool) -> Result<Self> {
-        if buf.len() < 96 {
+        if buf.len() < 100 {
             return Err(crate::Error::InvalidImage(
                 "xfs: inode buffer too small".into(),
             ));
@@ -261,7 +273,17 @@ impl DinodeCore {
         let format = DiFormat::from_byte(buf[5]);
         let uid = u32::from_be_bytes(buf[8..12].try_into().unwrap());
         let gid = u32::from_be_bytes(buf[12..16].try_into().unwrap());
-        let nlink = u32::from_be_bytes(buf[16..20].try_into().unwrap());
+        // A v1 inode keeps its link count in the 16-bit `di_onlink` and
+        // has padding where v2+ store `di_nlink` and the project id.
+        let (nlink, projid) = if version == 1 {
+            (u16::from_be_bytes(buf[6..8].try_into().unwrap()) as u32, 0)
+        } else {
+            (
+                u32::from_be_bytes(buf[16..20].try_into().unwrap()),
+                u32::from(u16::from_be_bytes(buf[22..24].try_into().unwrap())) << 16
+                    | u32::from(u16::from_be_bytes(buf[20..22].try_into().unwrap())),
+            )
+        };
         // di_flags2 (and therefore BIGTIME) only exists on v3 inodes.
         let flags2 = if version >= 3 && buf.len() >= 128 {
             u64::from_be_bytes(buf[120..128].try_into().unwrap())
@@ -274,22 +296,16 @@ impl DinodeCore {
         let ctime = XfsTimestamp::decode_with(&buf[48..56], bigtime);
         let size = u64::from_be_bytes(buf[56..64].try_into().unwrap());
         let nblocks = u64::from_be_bytes(buf[64..72].try_into().unwrap());
-        let (nextents, anextents) = if nrext64 {
+        let wide = nrext64 && version >= 3 && (flags2 & XFS_DIFLAG2_NREXT64) != 0;
+        let (nextents, anextents) = if wide {
             let big_nextents = u64::from_be_bytes(buf[24..32].try_into().unwrap());
             let big_anextents = u32::from_be_bytes(buf[76..80].try_into().unwrap());
-            let nextents = u32::try_from(big_nextents).map_err(|_| {
-                crate::Error::Unsupported(format!(
-                    "xfs: inode has {big_nextents} data-fork extents (> u32); \
-                     64-bit extent counts beyond u32 are not supported"
-                ))
-            })?;
-            let anextents = u16::try_from(big_anextents).map_err(|_| {
-                crate::Error::Unsupported(format!(
-                    "xfs: inode has {big_anextents} attr-fork extents (> u16); \
-                     64-bit extent counts beyond u16 are not supported"
-                ))
-            })?;
-            (nextents, anextents)
+            // Counts past the in-memory width can only belong to B-tree
+            // forks, which are walked rather than counted.
+            (
+                u32::try_from(big_nextents).unwrap_or(u32::MAX),
+                u16::try_from(big_anextents).unwrap_or(u16::MAX),
+            )
         } else {
             (
                 u32::from_be_bytes(buf[76..80].try_into().unwrap()),
@@ -301,16 +317,17 @@ impl DinodeCore {
         let flags = u16::from_be_bytes(buf[90..92].try_into().unwrap());
         let generation = u32::from_be_bytes(buf[92..96].try_into().unwrap());
 
-        let (literal_offset, di_ino) = if version >= 3 {
+        let (literal_offset, di_ino, crtime) = if version >= 3 {
             if buf.len() < 176 {
                 return Err(crate::Error::InvalidImage(
                     "xfs: v3 inode buffer too small for core".into(),
                 ));
             }
             let ino = u64::from_be_bytes(buf[152..160].try_into().unwrap());
-            (176, Some(ino))
+            let crtime = XfsTimestamp::decode_with(&buf[144..152], bigtime);
+            (176, Some(ino), Some(crtime))
         } else {
-            (96, None)
+            (100, None, None)
         };
 
         if let DiFormat::Unknown(b) = format {
@@ -339,6 +356,8 @@ impl DinodeCore {
             flags,
             generation,
             flags2,
+            projid,
+            crtime,
             di_ino,
             literal_offset,
         })
@@ -353,7 +372,8 @@ impl DinodeCore {
         } else {
             self.literal_offset + (self.forkoff as usize) * 8
         };
-        &buf[self.literal_offset..end.min(buf.len())]
+        buf.get(self.literal_offset..end.min(buf.len()))
+            .unwrap_or(&[])
     }
 
     pub fn is_dir(&self) -> bool {
@@ -459,7 +479,13 @@ impl V3DinodeBuilder {
         buf[96..100].copy_from_slice(&u32::MAX.to_be_bytes());
         // di_crc at 100..104 — caller's responsibility via stamp_v3_inode_crc
         // di_flags2 at 120..128 — REFLINK / BIGTIME / NREXT64 etc.
-        buf[120..128].copy_from_slice(&self.flags2.to_be_bytes());
+        // The wide counter layout is announced per inode.
+        let flags2 = if self.nrext64 {
+            self.flags2 | XFS_DIFLAG2_NREXT64
+        } else {
+            self.flags2
+        };
+        buf[120..128].copy_from_slice(&flags2.to_be_bytes());
         buf[144..152].copy_from_slice(&self.crtime.encode(bigtime));
         buf[152..160].copy_from_slice(&self.di_ino.to_be_bytes());
         buf[160..176].copy_from_slice(&self.uuid);
