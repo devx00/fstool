@@ -64,6 +64,7 @@ compile_error!(
     not(any(
         feature = "btrfs",
         feature = "erofs",
+        feature = "romfs",
         feature = "affs",
         feature = "apfs",
         feature = "archive",

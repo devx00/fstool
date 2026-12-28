@@ -175,6 +175,9 @@ pub enum FsKind {
     /// Single-device, read-only Btrfs.
     #[cfg(feature = "btrfs")]
     Btrfs,
+    /// Linux romfs, read-only.
+    #[cfg(feature = "romfs")]
+    Romfs,
 }
 
 /// The error for a format whose on-disk signature was recognised (or whose
@@ -220,22 +223,26 @@ struct ReaderSpec {
     open: fn(&mut dyn BlockDevice) -> Result<Box<dyn crate::fs::Filesystem + Send>>,
 }
 
-/// The [`READERS`] entry for `$ty`, which exposes `probe` and `open`.
+/// The [`READERS`] entry for the reader in module `$m`, which exposes
+/// `probe` and the type `$ty` with an `open`.
 #[allow(unused_macros)]
 macro_rules! reader {
-    ($variant:ident, $name:literal, $early:literal, $ty:path) => {
+    ($variant:ident, $name:literal, $early:literal, $m:ident :: $ty:ident) => {
         ReaderSpec {
             kind: FsKind::$variant,
             name: $name,
             early: $early,
-            probe: <$ty>::probe,
-            open: |dev| Ok(Box::new(<$ty>::open(dev)?)),
+            probe: crate::fs::$m::probe,
+            open: |dev| Ok(Box::new(crate::fs::$m::$ty::open(dev)?)),
         }
     };
 }
 
 /// Probed in order within each `early` class.
-static READERS: &[ReaderSpec] = &[];
+static READERS: &[ReaderSpec] = &[
+    #[cfg(feature = "romfs")]
+    reader!(Romfs, "romfs", true, romfs::Romfs),
+];
 
 fn probe_readers(dev: &mut dyn BlockDevice, early: bool) -> Result<Option<FsKind>> {
     for reader in READERS.iter().filter(|r| r.early == early) {
