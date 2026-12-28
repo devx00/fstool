@@ -309,10 +309,19 @@ pub fn decompress_resource_fork(
             "hfs+: decmpfs uncompressed size {expected_len} exceeds usize"
         ))
     })?;
-    let mut out = vec![0u8; expected];
+    // Reserved, not zeroed: a table of empty blocks can claim 64 KiB per
+    // four bytes of fork, so memory is only touched as blocks decode.
+    let mut out = Vec::new();
+    out.try_reserve_exact(expected).map_err(|_| {
+        crate::Error::InvalidImage(format!(
+            "hfs+: decmpfs uncompressed size {expected_len} is more than can be allocated"
+        ))
+    })?;
     let mut scratch = Vec::new();
-    for (i, dst) in out.chunks_mut(HFSCOMPRESS_BLOCK_SIZE).enumerate() {
-        table.decode_block(i, &mut read, &mut scratch, dst)?;
+    for i in 0..table.data_blocks() {
+        let at = out.len();
+        out.resize(at + table.block_len(i), 0);
+        table.decode_block(i, &mut read, &mut scratch, &mut out[at..])?;
     }
     Ok(out)
 }

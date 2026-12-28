@@ -963,7 +963,7 @@ impl HfsPlus {
             }
         };
         let file = self.resolve_hard_link(dev, file)?;
-        Ok(file.data_fork.logical_size)
+        Ok(self.logical_size(dev, &file))
     }
 
     // -- internal helpers ----------------------------------------------
@@ -1242,20 +1242,29 @@ impl HfsPlus {
         ForkReader::from_inline_plus_overflow(fork, &extra, self.volume_header.block_size, what)
     }
 
-    /// HFSCompression read path: look up `com.apple.decmpfs` for
-    /// `file.file_id`, decode the header, and return a reader over the
-    /// file's decompressed bytes. For codecs that store the payload in
-    /// the resource fork (type 4 / 8 / 12) only the block table is read
-    /// here; the reader then decodes one 64 KiB block at a time, straight
-    /// into the caller's buffer when a read covers a whole block, so the
-    /// file is never held in memory and seeks cost one block. The small
-    /// inline payloads (types 1 / 3 / 7 / 9 / 11) are decoded up front.
-    fn open_decmpfs_reader<'a>(
+    /// The size a regular file reads as: the data fork's, or for an
+    /// HFS-compressed file the uncompressed size its `com.apple.decmpfs`
+    /// header declares (the data fork of such a file is empty). A
+    /// compressed file whose header cannot be read reports the data fork;
+    /// opening it is what returns the error.
+    fn logical_size(&self, dev: &mut dyn BlockDevice, file: &CatalogFile) -> u64 {
+        if file.bsd.owner_flags & decmpfs::UF_COMPRESSED != 0
+            && let Ok((header, _)) = self.decmpfs_xattr(dev, file, "")
+        {
+            return header.uncompressed_size;
+        }
+        file.data_fork.logical_size
+    }
+
+    /// The `com.apple.decmpfs` attribute of the `UF_COMPRESSED` file
+    /// `file`: its decoded header and the whole attribute (header
+    /// included).
+    fn decmpfs_xattr(
         &self,
-        dev: &'a mut dyn BlockDevice,
+        dev: &mut dyn BlockDevice,
         file: &CatalogFile,
         path: &str,
-    ) -> Result<HfsPlusFileReader<'a>> {
+    ) -> Result<(decmpfs::DecmpfsHeader, Vec<u8>)> {
         let attrs = self.attributes.as_ref().ok_or_else(|| {
             crate::Error::InvalidImage(format!(
                 "hfs+: {path:?} has UF_COMPRESSED set but volume has no \
@@ -1304,6 +1313,32 @@ impl HfsPlus {
             )));
         }
         let header = decmpfs::DecmpfsHeader::decode(&xattr_bytes)?;
+        Ok((header, xattr_bytes))
+    }
+
+    /// HFSCompression read path: look up `com.apple.decmpfs` for
+    /// `file.file_id`, decode the header, and return a reader over the
+    /// file's decompressed bytes. For codecs that store the payload in
+    /// the resource fork (type 4 / 8 / 12) only the block table is read
+    /// here; the reader then decodes one 64 KiB block at a time, straight
+    /// into the caller's buffer when a read covers a whole block, so the
+    /// file is never held in memory and seeks cost one block. The small
+    /// inline payloads (types 1 / 3 / 7 / 9 / 11) are decoded up front.
+    fn open_decmpfs_reader<'a>(
+        &self,
+        dev: &'a mut dyn BlockDevice,
+        file: &CatalogFile,
+        path: &str,
+    ) -> Result<HfsPlusFileReader<'a>> {
+        let (header, xattr_bytes) = self.decmpfs_xattr(&mut *dev, file, path)?;
+        // An empty file has nothing to decode, whatever payload (if any)
+        // sits behind the header: XNU answers a read at or past the
+        // uncompressed size without calling the decompressor.
+        if header.uncompressed_size == 0
+            && !matches!(header.compression_type, decmpfs::CompressionType::Unknown(t) if t != 9)
+        {
+            return Ok(HfsPlusFileReader::buffered(Vec::new()));
+        }
         if header.compression_type.is_resource_fork() {
             // Type 4 / 8 / 12 — payload lives in the resource fork.
             if file.resource_fork.logical_size == 0 {
@@ -1497,7 +1532,11 @@ impl HfsPlus {
                 };
                 let size = match &record {
                     CatalogRecord::File(f) if matches!(kind, EntryKind::Regular) => {
-                        f.data_fork.logical_size
+                        if f.is_hard_link() {
+                            f.data_fork.logical_size
+                        } else {
+                            self.logical_size(dev, f)
+                        }
                     }
                     _ => 0,
                 };
@@ -2229,7 +2268,7 @@ impl crate::fs::Filesystem for HfsPlus {
                 f.file_id,
                 f.content_mod_date,
                 false,
-                f.data_fork.logical_size,
+                self.logical_size(dev, f),
             ),
             CatalogRecord::Thread(_) => {
                 return Err(crate::Error::InvalidImage(format!(
