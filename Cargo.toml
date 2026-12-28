@@ -478,11 +478,15 @@ sevenz = [
 # (7zAES data and optionally the header, like `7zz -p -mhe=on`) also needs
 # `sevenz-aes`; without it a password is refused as Unsupported.
 sevenz-write = ["sevenz", "compcol/lzma2"]
-# RAR reader (read-only): RAR5 store + compressed via compcol's rar5 decoder,
-# including solid groups (decoded as one continuous stream; a sequential walk
-# such as repack decompresses the group once). (RAR4 would add compcol/rar1+
-# rar2+rar3 later.)
-rar = ["archive", "dep:compcol", "compcol/rar5"]
+# RAR reader (read-only): RAR 1.3 through RAR 7 archives: every
+# decompressor and filter (in-tree; PPMd var.H model taken from compcol),
+# solid chains, multi-volume sets, links, CRC-32 / BLAKE2sp verification and
+# the legacy RAR 1.x/2.0 ciphers.
+rar = ["archive"]
+# AES-encrypted RAR archives: RAR 3.x/4.x (AES-128-CBC, SHA-1 KDF) and RAR 5
+# (AES-256-CBC, PBKDF2-HMAC-SHA256), data and headers. AES, HMAC and SHA-256
+# from `purecrypto`.
+rar-aes = ["rar", "dep:purecrypto"]
 zstd = ["std", "dep:compcol", "compcol/zstd"]
 lzo = ["std", "dep:compcol", "compcol/lzo"]
 # bzip2: `.tar.bz2` streaming I/O and zip method 12, read and write.

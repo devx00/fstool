@@ -1,28 +1,39 @@
 //! RAR (`.rar`) reader.
 //!
-//! Recognised by `detect_fs` via the `Rar!\x1A\x07` signature (byte 7 is
-//! `0x01` for RAR5, `0x00` for RAR4). RAR compression is proprietary and
-//! reverse-engineered; **creation is forbidden by the RAR licence**, so this
-//! is read-only at best.
+//! RAR compression is proprietary; **creating archives is forbidden by the
+//! RAR licence**, so this is read-only. With the `rar` Cargo feature it
+//! reads every generation of the format:
 //!
-//! With the `rar` Cargo feature this is a real **read-only RAR5** reader:
-//! it walks the RAR5 block chain (vint-encoded headers), and extracts each
-//! file's contiguous packed run — Store verbatim, or compressed via
-//! `compcol::rar5` (LZ77/Huffman incl. the x86 E8/E8E9 filters).
+//! * **RAR 1.3/1.4** (`RE~^`) and **RAR 1.5–4.x** (`Rar!\x1a\x07\x00`):
+//!   main, file and service headers, large-file fields, Unicode names,
+//!   salts, extended times; comments, recovery records and other
+//!   sub-blocks are skipped. Decompressors: the RAR 1.5 adaptive coder, the
+//!   RAR 2.0 LZ/Huffman coder with its multimedia predictor, and the
+//!   RAR 2.9+ coder (LZ/Huffman, PPMd var.H, and the standard filter
+//!   programs: x86 E8/E8E9, Itanium, delta, RGB, audio).
+//! * **RAR 5 / RAR 7** (`Rar!\x1a\x07\x01\x00`): every filter (delta, E8,
+//!   E8E9, ARM), redirections (symlinks, hard links, file copies), Unix
+//!   owners, dictionaries up to 64 GiB with memory that grows only with
+//!   the data actually decoded.
+//! * **Solid archives**: a member that continues its predecessor's
+//!   dictionary is decoded through a persistent forward cursor, so a
+//!   sequential walk decompresses the chain exactly once; reading an
+//!   earlier member rebuilds the cursor from the start of the chain.
+//! * **Multi-volume sets**: the later volumes are supplied as extra
+//!   devices through [`RarOptions::volumes`].
+//! * **Encryption**: the RAR 1.3, 1.5 and 2.0 ciphers, RAR 3.x
+//!   AES-128-CBC with its SHA-1 key derivation, RAR 5 AES-256-CBC with
+//!   PBKDF2-HMAC-SHA256 and its password check value, and encrypted
+//!   headers of both. AES needs the `rar-aes` feature.
+//! * **Integrity**: CRC-32 and BLAKE2sp (and the RAR 1.3 16-bit sum) are
+//!   verified whenever a member is read from its start to its end.
 //!
-//! **Solid archives** are supported: a solid group is the concatenation of
-//! its members' packed runs decoded as one continuous stream with a shared
-//! LZ window (`compcol::rar5` itself is per-stream, so we drive a single
-//! resumable decoder over the whole group ourselves). A persistent forward
-//! cursor (`imp::LiveSolid`) lets a sequential walk — notably `repack` —
-//! decompress the group exactly **once**; a backward/random read of an
-//! earlier member rebuilds the cursor and re-decodes from the group start
-//! (correct, bounded memory, no whole-group buffering).
+//! File handles are seekable without buffering the member: a forward
+//! seek decodes and discards, a backward seek restarts the decode.
 //!
-//! Out of scope (clean `Unsupported`): RAR4, encryption, stored members
-//! inside a solid group, the delta/ARM/other RAR5 filters compcol doesn't
-//! decode, multi-volume sets. Without the `rar` feature this stays a
-//! detection-only scaffold.
+//! Without the `rar` feature this stays a detection-only scaffold.
+
+#![allow(clippy::type_complexity)]
 
 use std::path::Path;
 
@@ -31,63 +42,190 @@ use crate::block::BlockDevice;
 use crate::fs::archive::ArchiveFs;
 use crate::fs::{DirEntry, FileAttrs, FileReadHandle, Filesystem, MutationCapability};
 
+#[cfg(feature = "rar")]
+#[path = "rar_bits.rs"]
+mod rar_bits;
+#[cfg(feature = "rar")]
+#[path = "rar_crypt.rs"]
+mod rar_crypt;
+#[cfg(feature = "rar")]
+#[path = "rar_filter.rs"]
+mod rar_filter;
+#[cfg(feature = "rar")]
+#[path = "rar_hdr.rs"]
+mod rar_hdr;
+#[cfg(feature = "rar")]
+#[path = "rar_ppmd.rs"]
+mod rar_ppmd;
+#[cfg(feature = "rar")]
+#[path = "rar_unp15.rs"]
+mod rar_unp15;
+#[cfg(feature = "rar")]
+#[path = "rar_unp20.rs"]
+mod rar_unp20;
+#[cfg(feature = "rar")]
+#[path = "rar_unp29.rs"]
+mod rar_unp29;
+#[cfg(feature = "rar")]
+#[path = "rar_unp50.rs"]
+mod rar_unp50;
+
+/// Inputs a RAR archive cannot supply itself.
+#[derive(Default)]
+pub struct RarOptions {
+    /// Password for encrypted members and encrypted headers.
+    pub password: Option<String>,
+    /// The other volumes of a multi-volume set, in order (the device given
+    /// to `open_with` is the first volume). RAR 5 volumes carry their
+    /// number and are sorted by it.
+    pub volumes: Vec<Box<dyn BlockDevice>>,
+    /// Upper bound on the memory one decompression dictionary may take.
+    /// Dictionaries are allocated as data is decoded, so this only matters
+    /// for members larger than the limit packed with a dictionary larger
+    /// than the limit. Default 1 GiB.
+    pub max_dictionary: Option<u64>,
+}
+
+/// Archive-level facts of an opened RAR archive.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RarInfo {
+    /// Format generation: 1 (RAR 1.3/1.4), 4 (RAR 1.5–4.x) or 5.
+    pub format: u8,
+    /// The archive is solid.
+    pub solid: bool,
+    /// The device is one volume of a multi-volume set.
+    pub multi_volume: bool,
+    /// Volumes are named `name.partN.rar` rather than `.rar`, `.r00`, ….
+    pub new_numbering: bool,
+    /// File names and other headers are encrypted.
+    pub encrypted_headers: bool,
+    /// The set is incomplete: a member starts in a volume before the first
+    /// supplied one, or continues in a volume after the last.
+    pub missing_volumes: bool,
+    /// Offset of the archive in the device (non-zero behind a
+    /// self-extracting stub).
+    pub offset: u64,
+}
+
+/// Cheap signature check at offset 0. Archives behind a self-extracting
+/// stub are found by [`RarFs::open`], not here.
+pub fn probe(dev: &mut dyn BlockDevice) -> Result<bool> {
+    let mut sig = [0u8; 8];
+    let n = dev.total_size().min(8) as usize;
+    if n < 7 {
+        return Ok(false);
+    }
+    dev.read_at(0, &mut sig[..n])?;
+    let sig = &sig[..n];
+    Ok(sig.starts_with(b"Rar!\x1a\x07\x00") || sig.starts_with(b"Rar!\x1a\x07\x01\x00"))
+}
+
+/// Name of the volume that follows `name` in a multi-volume set, for
+/// callers that locate volumes by file name. `new_numbering` is
+/// [`RarInfo::new_numbering`].
+pub fn next_volume_name(name: &str, new_numbering: bool) -> Option<String> {
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) => (&name[..dot], &name[dot + 1..]),
+        None => (name, ""),
+    };
+    if new_numbering {
+        // Increment the last run of digits in the stem, keeping its width.
+        let bytes = stem.as_bytes();
+        let end = bytes.iter().rposition(|b| b.is_ascii_digit())? + 1;
+        let start = bytes[..end]
+            .iter()
+            .rposition(|b| !b.is_ascii_digit())
+            .map_or(0, |p| p + 1);
+        let digits = &stem[start..end];
+        let next = digits.parse::<u64>().ok()?.checked_add(1)?;
+        let dot = if ext.is_empty() { "" } else { "." };
+        return Some(format!(
+            "{}{:0width$}{}{dot}{ext}",
+            &stem[..start],
+            next,
+            &stem[end..],
+            width = digits.len()
+        ));
+    }
+    // Old scheme: .rar, .r00, .r01 … .r99, .s00 …
+    let e = ext.as_bytes();
+    if e.len() == 3 && e[1].is_ascii_digit() && e[2].is_ascii_digit() {
+        let n = (e[1] - b'0') as u32 * 10 + (e[2] - b'0') as u32 + 1;
+        let (letter, n) = if n == 100 {
+            ((e[0] + 1) as char, 0)
+        } else {
+            (e[0] as char, n)
+        };
+        if !letter.is_ascii_alphabetic() {
+            return None;
+        }
+        return Some(format!("{stem}.{letter}{n:02}"));
+    }
+    let first = ext.chars().next().unwrap_or('r');
+    let letter = if first.is_ascii_uppercase() { 'R' } else { 'r' };
+    Some(format!("{stem}.{letter}00"))
+}
+
 /// RAR filesystem handle.
 pub struct RarFs {
     fs: ArchiveFs,
     #[cfg(feature = "rar")]
-    files: std::collections::HashMap<String, imp::Entry>,
-    /// Solid groups (>1 member). `imp::Entry::Solid` indexes into this.
-    #[cfg(feature = "rar")]
-    groups: Vec<imp::SolidGroup>,
-    /// Persistent forward decode cursor for the most-recently-read solid
-    /// group, so a sequential walk decompresses the group only once.
-    #[cfg(feature = "rar")]
-    live: Option<imp::LiveSolid>,
-    /// Count of solid-cursor (re)builds — instrumentation for the
-    /// decode-once guarantee. An in-order walk of a group builds it once.
-    #[cfg(feature = "rar")]
-    rebuilds: usize,
+    st: Box<imp::State>,
 }
 
 impl RarFs {
-    #[cfg(feature = "rar")]
+    /// Open a single-volume archive without a password.
     pub fn open(dev: &mut dyn BlockDevice) -> Result<Self> {
-        // Detection already matched `Rar!\x1A\x07`; branch on the version.
-        // RAR5 marker is `Rar!\x1A\x07\x01\x00` — the version byte is [6]
-        // (0x01 = RAR5, 0x00 = RAR4, whose marker is 7 bytes).
-        let mut sig = [0u8; 8];
-        dev.read_at(0, &mut sig)?;
-        if sig[6] != 0x01 {
-            // RAR4 (and the unlikely future v6+) — not implemented.
-            return Ok(Self {
-                fs: ArchiveFs::scaffold("rar"),
-                files: std::collections::HashMap::new(),
-                groups: Vec::new(),
-                live: None,
-                rebuilds: 0,
-            });
-        }
-        let p = imp::scan(dev)?;
+        Self::open_with(dev, RarOptions::default())
+    }
+
+    /// Open with a password.
+    pub fn open_with_password(dev: &mut dyn BlockDevice, password: Option<&str>) -> Result<Self> {
+        Self::open_with(
+            dev,
+            RarOptions {
+                password: password.map(str::to_owned),
+                ..RarOptions::default()
+            },
+        )
+    }
+
+    /// Open with a password and/or the remaining volumes of a set.
+    #[cfg(feature = "rar")]
+    pub fn open_with(dev: &mut dyn BlockDevice, opts: RarOptions) -> Result<Self> {
+        let (index, st) = imp::open(dev, opts)?;
         Ok(Self {
-            fs: ArchiveFs::from_index(p.index),
-            files: p.files,
-            groups: p.groups,
-            live: None,
-            rebuilds: 0,
+            fs: ArchiveFs::from_index(index),
+            st: Box::new(st),
         })
     }
 
     #[cfg(not(feature = "rar"))]
-    pub fn open(_dev: &mut dyn BlockDevice) -> Result<Self> {
+    pub fn open_with(_dev: &mut dyn BlockDevice, _opts: RarOptions) -> Result<Self> {
         Ok(Self {
             fs: ArchiveFs::scaffold("rar"),
         })
+    }
+
+    /// Archive-level facts: format generation, solid, volume naming….
+    #[cfg(feature = "rar")]
+    pub fn info(&self) -> &RarInfo {
+        &self.st.info
     }
 
     pub fn format(_dev: &mut dyn BlockDevice, _opts: &()) -> Result<Self> {
         Err(crate::Error::Unsupported(
             "rar: creating archives is not supported (RAR compression is proprietary)".into(),
         ))
+    }
+
+    #[cfg(feature = "rar")]
+    fn member(&self, path: &Path) -> Result<Option<usize>> {
+        let s = path
+            .to_str()
+            .ok_or_else(|| crate::Error::InvalidArgument("rar: non-UTF-8 path".to_string()))?;
+        let key = crate::fs::archive::tree::normalise_path(s);
+        Ok(self.st.files.get(&key).copied())
     }
 }
 
@@ -148,7 +286,24 @@ impl Filesystem for RarFs {
     }
 
     fn list(&mut self, dev: &mut dyn BlockDevice, path: &Path) -> Result<Vec<DirEntry>> {
-        self.fs.list(dev, path)
+        #[allow(unused_mut)]
+        let mut entries = self.fs.list(dev, path)?;
+        #[cfg(feature = "rar")]
+        if !self.st.links.is_empty() {
+            // Hard links share their target's inode.
+            let base = path
+                .to_str()
+                .unwrap_or("/")
+                .trim_end_matches('/')
+                .to_owned();
+            for e in &mut entries {
+                let full = crate::fs::archive::tree::normalise_path(&format!("{base}/{}", e.name));
+                if let Some(link) = self.st.links.get(&full) {
+                    e.inode = link.inode;
+                }
+            }
+        }
+        Ok(entries)
     }
 
     fn read_file<'a>(
@@ -157,17 +312,10 @@ impl Filesystem for RarFs {
         path: &Path,
     ) -> Result<Box<dyn std::io::Read + 'a>> {
         #[cfg(feature = "rar")]
-        match self.lookup(path)? {
-            imp::Lookup::Plain(f) => return imp::open_file(dev, &f),
-            imp::Lookup::Solid { group, member } => {
-                return self.read_solid(dev, group, member);
-            }
-            imp::Lookup::Unextractable(key) => {
-                return Err(crate::Error::Unsupported(format!(
-                    "rar: {key:?} cannot be extracted (encrypted, stored-in-solid, or unsupported method)"
-                )));
-            }
-            imp::Lookup::NotRegular => {}
+        if let Some(m) = self.member(path)? {
+            self.st.check_readable(m)?;
+            let len = self.st.members[m].unp_size;
+            return Ok(Box::new(imp::Handle::new(&mut self.st, dev, m, len)));
         }
         self.fs.read_file(dev, path)
     }
@@ -178,27 +326,14 @@ impl Filesystem for RarFs {
         path: &Path,
     ) -> Result<Box<dyn FileReadHandle + 'a>> {
         #[cfg(feature = "rar")]
-        match self.lookup(path)? {
-            imp::Lookup::Plain(f) => {
-                use std::io::Read;
-                let mut r = imp::open_file(dev, &f)?;
-                let mut bytes = Vec::new();
-                r.read_to_end(&mut bytes).map_err(crate::Error::from)?;
-                return Ok(Box::new(imp::mem_handle(bytes)));
-            }
-            imp::Lookup::Solid { group, member } => {
-                use std::io::Read;
-                let mut r = self.read_solid(dev, group, member)?;
-                let mut bytes = Vec::new();
-                r.read_to_end(&mut bytes).map_err(crate::Error::from)?;
-                return Ok(Box::new(imp::mem_handle(bytes)));
-            }
-            imp::Lookup::Unextractable(key) => {
-                return Err(crate::Error::Unsupported(format!(
-                    "rar: {key:?} cannot be extracted (encrypted, stored-in-solid, or unsupported method)"
-                )));
-            }
-            imp::Lookup::NotRegular => {}
+        if let Some(m) = self.member(path)? {
+            self.st.check_readable(m)?;
+            let len = match self.st.members[m].unp_size {
+                Some(n) => n,
+                // The header does not say: decode once to find out.
+                None => self.st.measure(dev, m)?,
+            };
+            return Ok(Box::new(imp::Handle::new(&mut self.st, dev, m, Some(len))));
         }
         self.fs.open_file_ro(dev, path)
     }
@@ -228,656 +363,1062 @@ impl Filesystem for RarFs {
     }
 
     fn getattr(&mut self, dev: &mut dyn BlockDevice, path: &Path) -> Result<FileAttrs> {
-        self.fs.getattr(dev, path)
-    }
-}
-
-#[cfg(feature = "rar")]
-impl RarFs {
-    fn lookup(&self, path: &Path) -> Result<imp::Lookup> {
-        let s = path
-            .to_str()
-            .ok_or_else(|| crate::Error::InvalidArgument("rar: non-UTF-8 path".to_string()))?;
-        let key = crate::fs::archive::tree::normalise_path(s);
-        Ok(match self.files.get(&key) {
-            Some(imp::Entry::Plain(f)) => imp::Lookup::Plain(*f),
-            Some(imp::Entry::Solid { group, member }) => imp::Lookup::Solid {
-                group: *group,
-                member: *member,
-            },
-            Some(imp::Entry::Unextractable) => imp::Lookup::Unextractable(key),
-            None => imp::Lookup::NotRegular,
-        })
-    }
-
-    /// Open member `member` of solid `group` as a bounded streaming reader,
-    /// driving the persistent forward cursor so that an in-order walk decodes
-    /// the group only once. A request for a member at or after the cursor
-    /// advances it (skipping intervening output); a request before the cursor
-    /// rebuilds it and re-decodes from the group start.
-    fn read_solid<'a>(
-        &'a mut self,
-        dev: &'a mut dyn BlockDevice,
-        group: usize,
-        member: usize,
-    ) -> Result<Box<dyn std::io::Read + 'a>> {
-        let RarFs {
-            live,
-            groups,
-            rebuilds,
-            ..
-        } = self;
-        let g = &groups[group];
-        let start = g.starts[member];
-        let remaining = g.starts[member + 1] - start;
-
-        // Reuse the live cursor only if it's this group and hasn't already
-        // advanced past where we need to start; otherwise rebuild from zero.
-        let reusable = matches!(live, Some(l) if l.group == group && l.out_pos <= start);
-        if !reusable {
-            *live = Some(imp::LiveSolid::new(group, g.window, g.total));
-            *rebuilds += 1;
+        #[allow(unused_mut)]
+        let mut attrs = self.fs.getattr(dev, path)?;
+        #[cfg(feature = "rar")]
+        if let Some(s) = path.to_str()
+            && let Some(link) = self
+                .st
+                .links
+                .get(&crate::fs::archive::tree::normalise_path(s))
+        {
+            attrs.inode = link.inode;
+            attrs.nlink = link.nlink;
         }
-        let l = live.as_mut().unwrap();
-        imp::skip_to(l, g, dev, start)?;
-        Ok(Box::new(imp::SolidReader {
-            live: l,
-            areas: &g.areas,
-            dev,
-            remaining,
-        }))
+        Ok(attrs)
     }
 }
 
 #[cfg(feature = "rar")]
 mod imp {
-    //! RAR5 container parser + per-file decode.
+    //! Volume assembly and the member read engine.
 
     use std::collections::HashMap;
-    use std::io::{self, Read};
+    use std::io::{self, Read, Seek, SeekFrom};
 
-    // Bring the `compcol::Decoder` trait methods (`decode` / `discard_output`
-    // / `finish`) into scope without shadowing the concrete
-    // `compcol::rar5::Decoder` type, plus the `Status` enum.
-    use compcol::Decoder as _;
-    use compcol::Status;
-
+    use super::rar_bits::{Src, corrupt};
+    use super::rar_crypt::{self as crypt, Blake2sp, Cipher, Rar5Keys};
+    use super::rar_hdr::{
+        self as hdr, Crypt, Family, Format, Hash, LinkKind, RawFile, Volume, needs_password,
+        wrong_password,
+    };
+    use super::rar_unp15::Unpack15;
+    use super::rar_unp20::Unpack20;
+    use super::rar_unp29::Unpack29;
+    use super::rar_unp50::Unpack50;
+    use super::{RarInfo, RarOptions};
     use crate::block::BlockDevice;
-    use crate::fs::archive::reader::{BoundedDevReader, ReadAhead};
     use crate::fs::archive::{ArchiveEntry, ArchiveIndex, Crypto, DataLocator, EntryKind, Method};
     use crate::{Error, Result};
 
-    /// Staging chunk pulled from the device per refill while driving the solid
-    /// decoder. The decoder buffers input internally, so this only needs to be
-    /// large enough to amortise `read_at` calls.
-    const SOLID_CHUNK: usize = 64 * 1024;
-    /// Ceiling on the LZ window we will allocate from a file's dict bits.
-    /// RAR5's dict_n maxes at 15 (1 GiB nominal); a malicious archive can
-    /// set it to force an OOM. Cap at 64 MiB — larger windows just mean a
-    /// slightly less efficient (but correct) decode for honest archives,
-    /// which in practice never exceed this for the files we extract.
-    const MAX_WINDOW: usize = 64 * 1024 * 1024;
+    const DEFAULT_MAX_DICT: u64 = 1 << 30;
+    /// Output a decoder may produce beyond a member's declared size before
+    /// the stream counts as damaged. Valid streams overshoot by at most
+    /// the tail of one match (RAR 1.5/2.0 have no end marker); a damaged
+    /// one would otherwise be decoded for as long as its bits last when
+    /// the next solid member is wanted.
+    const MAX_EXCESS: u64 = 4096;
+    const STORE_CHUNK: usize = 64 * 1024;
+    /// Keys kept per archive handle (each costs a KDF run to recompute).
+    const KEY_CACHE: usize = 64;
+    const MAX_VOLUMES: usize = 4096;
 
-    // RAR5 header types.
-    const HEAD_FILE: u64 = 2;
-    const HEAD_END: u64 = 5;
-    // Common header flags.
-    const HFLAG_EXTRA: u64 = 0x01;
-    const HFLAG_DATA: u64 = 0x02;
-    // File flags.
-    const FFLAG_DIR: u64 = 0x01;
-    const FFLAG_MTIME: u64 = 0x02;
-    const FFLAG_CRC: u64 = 0x04;
-
-    /// A RAR5 file's packed run + how to decode it.
+    /// One contiguous run of a member's packed data.
     #[derive(Debug, Clone, Copy)]
-    pub struct RarFile {
-        pub data_offset: u64,
-        pub pack_size: u64,
-        pub unpack_size: u64,
-        pub window: usize,
-        pub store: bool,
-    }
-
-    /// What a path resolves to in the per-file table.
-    pub enum Entry {
-        /// Standalone member (its own 1-member group): decoded independently.
-        Plain(RarFile),
-        /// Member of a multi-member solid group; indices into `RarFs::groups`.
-        Solid { group: usize, member: usize },
-        /// Recognised but undecodable (encrypted, stored-in-solid, …).
-        Unextractable,
-    }
-
-    pub enum Lookup {
-        Plain(RarFile),
-        Solid { group: usize, member: usize },
-        Unextractable(String),
-        NotRegular,
-    }
-
-    /// One member's packed run within a solid group.
-    #[derive(Debug, Clone, Copy)]
-    pub struct DataArea {
-        pub offset: u64,
-        pub pack: u64,
-    }
-
-    /// A solid group: members' packed runs form one continuous LZ stream
-    /// sharing a single window. `starts[i]..starts[i+1]` is member `i`'s byte
-    /// range in the decoded output; `starts` has `members + 1` entries.
-    pub struct SolidGroup {
-        pub areas: Vec<DataArea>,
-        pub window: usize,
-        pub starts: Vec<u64>,
-        pub total: u64,
-    }
-
-    /// Persistent forward decode cursor over one solid group. The owned
-    /// `compcol::rar5::Decoder` carries the LZ window across members; the
-    /// compressed cursor (`in_area`/`in_off`) and the staging buffer survive
-    /// across `read_file` calls so a member boundary mid-chunk is seamless.
-    pub struct LiveSolid {
-        pub group: usize,
-        dec: compcol::rar5::Decoder,
-        /// Decompressed bytes emitted **or** discarded so far (absolute in the
-        /// group's output). The next sequential member begins exactly here.
-        pub out_pos: u64,
-        in_area: usize,
-        in_off: u64,
-        in_buf: Vec<u8>,
-        in_consumed: usize,
-        in_filled: usize,
-    }
-
-    impl LiveSolid {
-        pub fn new(group: usize, window: usize, total: u64) -> Self {
-            LiveSolid {
-                group,
-                dec: compcol::rar5::Decoder::with_unpack_size_and_window(total, window),
-                out_pos: 0,
-                in_area: 0,
-                in_off: 0,
-                in_buf: vec![0u8; SOLID_CHUNK],
-                in_consumed: 0,
-                in_filled: 0,
-            }
-        }
-    }
-
-    pub struct Parsed {
-        pub index: ArchiveIndex,
-        pub files: HashMap<String, Entry>,
-        pub groups: Vec<SolidGroup>,
-    }
-
-    /// Read a RAR5 vint (base-128 LE, high bit = continue) from `buf` at
-    /// `pos`. Returns `(value, bytes_consumed)`.
-    fn read_vint(buf: &[u8], pos: usize) -> Option<(u64, usize)> {
-        let mut val = 0u64;
-        let mut shift = 0u32;
-        let mut i = pos;
-        loop {
-            let b = *buf.get(i)?;
-            i += 1;
-            val |= ((b & 0x7f) as u64) << shift;
-            if b & 0x80 == 0 {
-                return Some((val, i - pos));
-            }
-            shift += 7;
-            if shift >= 64 {
-                return None;
-            }
-        }
-    }
-
-    /// Cursor over a header byte slice.
-    struct Cur<'a> {
-        b: &'a [u8],
-        p: usize,
-    }
-    impl<'a> Cur<'a> {
-        fn vint(&mut self) -> Result<u64> {
-            let (v, n) = read_vint(self.b, self.p)
-                .ok_or_else(|| Error::InvalidImage("rar: truncated vint".into()))?;
-            self.p += n;
-            Ok(v)
-        }
-        fn u32le(&mut self) -> Result<u32> {
-            let end = self.p + 4;
-            let s = self
-                .b
-                .get(self.p..end)
-                .ok_or_else(|| Error::InvalidImage("rar: truncated u32".into()))?;
-            self.p = end;
-            Ok(u32::from_le_bytes(s.try_into().unwrap()))
-        }
-        fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
-            let b: &'a [u8] = self.b;
-            let end = self.p + n;
-            let s = b
-                .get(self.p..end)
-                .ok_or_else(|| Error::InvalidImage("rar: truncated field".into()))?;
-            self.p = end;
-            Ok(s)
-        }
-    }
-
-    /// `len` bytes at `off`, through the scan's read-ahead window (block
-    /// headers of small members sit back to back).
-    fn read_at(
-        dev: &mut dyn BlockDevice,
-        win: &mut ReadAhead,
+    pub struct Part {
+        /// 0 is the device passed to each call; `n` is extra volume `n - 1`.
+        vol: usize,
         off: u64,
-        len: usize,
-    ) -> Result<Vec<u8>> {
-        win.read_vec(dev, off, len)
-    }
-
-    /// One member collected during the scan, before groups are finalised.
-    struct MemberB {
-        path: String,
-        data_offset: u64,
-        pack: u64,
-        unpack: u64,
-        method: u64,
-        window: usize,
-    }
-
-    /// Parse a RAR5 archive into the directory tree + per-file table.
-    ///
-    /// Files are grouped by solid runs: a file with the solid bit **clear**
-    /// (or the very first file) starts a new group; a file with the bit
-    /// **set** continues the current group. 1-member groups become
-    /// [`Entry::Plain`] (independent decode, the non-solid path); multi-member
-    /// groups become a [`SolidGroup`] with each member an [`Entry::Solid`].
-    pub fn scan(dev: &mut dyn BlockDevice) -> Result<Parsed> {
-        let dev_len = dev.total_size();
-        let mut index = ArchiveIndex::new("rar");
-        let mut win = ReadAhead::new(dev);
-        // Members collected per solid run, in archive order.
-        let mut groups_b: Vec<Vec<MemberB>> = Vec::new();
-
-        let mut pos: u64 = 8; // past the 8-byte signature
-        while pos + 5 <= dev_len {
-            // CRC32 (4) + HeaderSize vint. Read a small preamble.
-            let pre_len = 16.min((dev_len - pos) as usize);
-            let pre = read_at(dev, &mut win, pos, pre_len)?;
-            let (head_size, hs_len) = match read_vint(&pre, 4) {
-                Some(v) => v,
-                None => break,
-            };
-            let header_start = pos + 4 + hs_len as u64;
-            // `head_size` is an untrusted vint (up to u64::MAX): a wrapped
-            // sum would slip past the bounds check and read out of range.
-            let Some(header_end) = header_start
-                .checked_add(head_size)
-                .filter(|&end| end <= dev_len)
-            else {
-                break;
-            };
-            let hdr = read_at(dev, &mut win, header_start, head_size as usize)?;
-            let mut c = Cur { b: &hdr, p: 0 };
-            let htype = c.vint()?;
-            let hflags = c.vint()?;
-            let _extra_size = if hflags & HFLAG_EXTRA != 0 {
-                c.vint()?
-            } else {
-                0
-            };
-            let data_size = if hflags & HFLAG_DATA != 0 {
-                c.vint()?
-            } else {
-                0
-            };
-
-            if htype == HEAD_END {
-                break;
-            }
-            if htype == HEAD_FILE {
-                let fflags = c.vint()?;
-                let unpack_size = c.vint()?;
-                let _attributes = c.vint()?;
-                if fflags & FFLAG_MTIME != 0 {
-                    c.u32le()?;
-                }
-                if fflags & FFLAG_CRC != 0 {
-                    c.u32le()?;
-                }
-                let comp = c.vint()?;
-                let _host_os = c.vint()?;
-                let name_len = c.vint()? as usize;
-                let name = c.bytes(name_len)?;
-
-                let path = crate::fs::archive::tree::normalise_path(&normalise_name(name));
-                let is_dir = fflags & FFLAG_DIR != 0;
-                if path != "/" && !is_dir {
-                    let mut entry = ArchiveEntry::regular(
-                        path.clone(),
-                        DataLocator {
-                            offset: 0,
-                            compressed_len: 0,
-                            uncompressed_len: unpack_size,
-                            method: Method::Stored,
-                            crypto: Crypto::None,
-                            crc32: None,
-                        },
-                    );
-                    entry.kind = EntryKind::Regular;
-                    index.push(entry);
-
-                    // compression info: bit 6 solid, bits 7..=9 method,
-                    // bits 10..=13 dict (window = 128 KiB << N).
-                    let solid = comp & 0x40 != 0;
-                    let method = (comp >> 7) & 0x7;
-                    let dict_n = (comp >> 10) & 0xf;
-                    // Compute the window with a 32-bit-safe shift and clamp
-                    // it: dict_n up to 15 would otherwise demand up to 1 GiB.
-                    // Also bound by the archive's real size — the window can
-                    // never usefully exceed the bytes we can read.
-                    let window = 0x20000u32
-                        .checked_shl(dict_n as u32)
-                        .map(|w| w as usize)
-                        .unwrap_or(MAX_WINDOW)
-                        .min(MAX_WINDOW)
-                        .min((dev_len as usize).max(0x20000));
-                    // A non-solid file (or the first file overall) starts a new
-                    // group; a solid file continues the current one.
-                    if !solid || groups_b.is_empty() {
-                        groups_b.push(Vec::new());
-                    }
-                    groups_b.last_mut().unwrap().push(MemberB {
-                        path,
-                        data_offset: header_end,
-                        pack: data_size,
-                        unpack: unpack_size,
-                        method,
-                        window,
-                    });
-                } else if path != "/" && is_dir {
-                    index.push(ArchiveEntry::dir(path));
-                }
-            }
-
-            // `data_size` is untrusted too; a wrapped position would either
-            // panic or re-read earlier headers forever. Past-the-end data
-            // just ends the scan (the member is already indexed; reads of
-            // it fail on their own bounds check).
-            let Some(next) = header_end.checked_add(data_size).filter(|&n| n <= dev_len) else {
-                break;
-            };
-            pos = next;
-        }
-
-        // Finalise groups into the per-file table + solid-group vector.
-        let mut files: HashMap<String, Entry> = HashMap::new();
-        let mut groups: Vec<SolidGroup> = Vec::new();
-        for members in groups_b {
-            if members.len() == 1 {
-                let m = &members[0];
-                files.insert(
-                    m.path.clone(),
-                    Entry::Plain(RarFile {
-                        data_offset: m.data_offset,
-                        pack_size: m.pack,
-                        unpack_size: m.unpack,
-                        window: m.window,
-                        store: m.method == 0,
-                    }),
-                );
-                continue;
-            }
-            // Multi-member solid group. A stored member isn't part of the LZ
-            // bitstream, so it would break the continuous decode — refuse the
-            // whole group cleanly rather than mis-decode.
-            if members.iter().any(|m| m.method == 0) {
-                for m in &members {
-                    files.insert(m.path.clone(), Entry::Unextractable);
-                }
-                continue;
-            }
-            let gi = groups.len();
-            let window = members[0].window;
-            let mut areas = Vec::with_capacity(members.len());
-            let mut starts = Vec::with_capacity(members.len() + 1);
-            let mut total = 0u64;
-            starts.push(0);
-            for (mi, m) in members.iter().enumerate() {
-                areas.push(DataArea {
-                    offset: m.data_offset,
-                    pack: m.pack,
-                });
-                total += m.unpack;
-                starts.push(total);
-                files.insert(
-                    m.path.clone(),
-                    Entry::Solid {
-                        group: gi,
-                        member: mi,
-                    },
-                );
-            }
-            groups.push(SolidGroup {
-                areas,
-                window,
-                starts,
-                total,
-            });
-        }
-
-        Ok(Parsed {
-            index,
-            files,
-            groups,
-        })
-    }
-
-    /// RAR stores forward-slash paths already; normalise to absolute.
-    fn normalise_name(bytes: &[u8]) -> String {
-        let raw = String::from_utf8_lossy(bytes);
-        let mut out = String::new();
-        for comp in raw.split(['/', '\\']) {
-            if comp.is_empty() || comp == "." || comp == ".." {
-                continue;
-            }
-            out.push('/');
-            out.push_str(comp);
-        }
-        out
-    }
-
-    /// Open a file's bytes as a bounded reader: Store yields the packed run
-    /// verbatim; compressed feeds `compcol::rar5` (capped at `unpack_size`).
-    pub fn open_file<'a>(dev: &'a mut dyn BlockDevice, f: &RarFile) -> Result<Box<dyn Read + 'a>> {
-        let run = BoundedDevReader::new(dev, f.data_offset, f.pack_size);
-        if f.store {
-            Ok(Box::new(run))
-        } else {
-            let dec = compcol::rar5::Decoder::with_unpack_size_and_window(f.unpack_size, f.window);
-            Ok(Box::new(compcol::io::DecoderReader::new(run, dec)))
-        }
-    }
-
-    /// Refill the staging buffer from the next compressed bytes of the solid
-    /// group, advancing past exhausted data areas. A fill never spans a data
-    /// area (the decoder treats the concatenation as one stream regardless).
-    /// Returns `false` once the group's whole compressed input is consumed.
-    fn refill(
-        in_buf: &mut [u8],
-        in_consumed: &mut usize,
-        in_filled: &mut usize,
-        in_area: &mut usize,
-        in_off: &mut u64,
-        areas: &[DataArea],
-        dev: &mut dyn BlockDevice,
-    ) -> Result<bool> {
-        while *in_area < areas.len() && *in_off >= areas[*in_area].pack {
-            *in_area += 1;
-            *in_off = 0;
-        }
-        if *in_area >= areas.len() {
-            return Ok(false);
-        }
-        let a = areas[*in_area];
-        let avail = a.pack - *in_off;
-        let want = (in_buf.len() as u64).min(avail) as usize;
-        dev.read_at(a.offset + *in_off, &mut in_buf[..want])?;
-        *in_consumed = 0;
-        *in_filled = want;
-        *in_off += want as u64;
-        Ok(true)
-    }
-
-    /// Advance the live cursor's decoder forward to absolute group offset
-    /// `target`, discarding the intervening output without materialising it.
-    /// For an in-order walk `target == out_pos` and this is a no-op.
-    pub fn skip_to(
-        l: &mut LiveSolid,
-        g: &SolidGroup,
-        dev: &mut dyn BlockDevice,
-        target: u64,
-    ) -> Result<()> {
-        while l.out_pos < target {
-            let LiveSolid {
-                dec,
-                in_buf,
-                in_consumed,
-                in_filled,
-                in_area,
-                in_off,
-                out_pos,
-                ..
-            } = l;
-            if *in_consumed >= *in_filled
-                && !refill(
-                    in_buf,
-                    in_consumed,
-                    in_filled,
-                    in_area,
-                    in_off,
-                    &g.areas,
-                    dev,
-                )?
-            {
-                return Err(Error::InvalidImage(
-                    "rar: solid stream ended before a member offset".into(),
-                ));
-            }
-            let n = (target - *out_pos) as usize;
-            let (p, _status) = dec
-                .discard_output(&in_buf[*in_consumed..*in_filled], n)
-                .map_err(|e| Error::InvalidImage(format!("rar: solid skip failed: {e:?}")))?;
-            *in_consumed += p.consumed;
-            *out_pos += p.written as u64;
-            if p.consumed == 0 && p.written == 0 {
-                return Err(Error::InvalidImage(
-                    "rar: solid decode stalled during skip".into(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Streaming reader over one member of a solid group. Drives the shared
-    /// resumable decoder (mirroring `compcol::io::DecoderReader`'s loop),
-    /// pulling compressed bytes from the device on demand and capping output
-    /// at the member's length so the cursor lands exactly on the next member.
-    pub struct SolidReader<'a> {
-        pub live: &'a mut LiveSolid,
-        pub areas: &'a [DataArea],
-        pub dev: &'a mut dyn BlockDevice,
-        pub remaining: u64,
-    }
-
-    impl Read for SolidReader<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.remaining == 0 || buf.is_empty() {
-                return Ok(0);
-            }
-            let want = (buf.len() as u64).min(self.remaining) as usize;
-            loop {
-                let LiveSolid {
-                    dec,
-                    in_buf,
-                    in_consumed,
-                    in_filled,
-                    in_area,
-                    in_off,
-                    out_pos,
-                    ..
-                } = &mut *self.live;
-                let had_input = if *in_consumed < *in_filled {
-                    true
-                } else {
-                    refill(
-                        in_buf,
-                        in_consumed,
-                        in_filled,
-                        in_area,
-                        in_off,
-                        self.areas,
-                        self.dev,
-                    )
-                    .map_err(io::Error::other)?
-                };
-                let (p, status) =
-                    dec.decode(&in_buf[*in_consumed..*in_filled], &mut buf[..want])?;
-                *in_consumed += p.consumed;
-                *out_pos += p.written as u64;
-                if p.written > 0 {
-                    self.remaining -= p.written as u64;
-                    return Ok(p.written);
-                }
-                if !had_input {
-                    // No compressed input left and nothing emitted: flush the
-                    // decoder's tail. A well-formed member ends here.
-                    let (pf, _s) = dec.finish(&mut buf[..want])?;
-                    if pf.written > 0 {
-                        *out_pos += pf.written as u64;
-                        self.remaining -= pf.written as u64;
-                        return Ok(pf.written);
-                    }
-                    return Ok(0);
-                }
-                // Had input but produced nothing — normally the decoder
-                // buffered an incomplete block (consumed all, InputEmpty) and
-                // the next loop refills. Guard against a wedged decoder.
-                if p.consumed == 0 && !matches!(status, Status::OutputFull) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "rar: solid decode made no progress",
-                    ));
-                }
-            }
-        }
-    }
-
-    /// Wrap decoded bytes as a seekable [`FileReadHandle`].
-    pub fn mem_handle(bytes: Vec<u8>) -> MemHandle {
-        let len = bytes.len() as u64;
-        MemHandle {
-            cur: io::Cursor::new(bytes),
-            len,
-        }
-    }
-
-    pub struct MemHandle {
-        cur: io::Cursor<Vec<u8>>,
         len: u64,
     }
-    impl Read for MemHandle {
+
+    pub struct Member {
+        parts: Vec<Part>,
+        pub unp_size: Option<u64>,
+        stored: bool,
+        family: Family,
+        /// Continues the dictionary of `prev`.
+        solid: bool,
+        /// First member of this member's solid chain.
+        chain: usize,
+        /// Next member of the chain.
+        next: Option<usize>,
+        /// Largest dictionary of the chain (on its first member).
+        chain_dict: u64,
+        hash: Hash,
+        crypt: Option<Crypt>,
+        /// The first part is in a volume that was not supplied.
+        headless: bool,
+        /// The last part continues in a volume that was not supplied.
+        open_ended: bool,
+    }
+
+    pub struct Link {
+        pub inode: u32,
+        pub nlink: u32,
+    }
+
+    pub struct State {
+        pub info: RarInfo,
+        /// Normalised path → member holding its data.
+        pub files: HashMap<String, usize>,
+        pub members: Vec<Member>,
+        /// Paths in a hard-link group → shared inode and link count.
+        pub links: HashMap<String, Link>,
+        vols: Vec<Box<dyn BlockDevice>>,
+        password: Option<String>,
+        max_dict: u64,
+        live: Option<Live>,
+        /// Decode cursors built so far (a sequential walk of a solid chain
+        /// builds one).
+        pub rebuilds: usize,
+        keys5: Vec<(([u8; 16], u8), Rar5Keys)>,
+        keys3: Vec<(Option<[u8; 8]>, ([u8; 16], [u8; 16]))>,
+    }
+
+    enum Dec {
+        Store,
+        V15(Box<Unpack15>),
+        V20(Box<Unpack20>),
+        V29(Box<Unpack29>),
+        V50(Box<Unpack50>),
+    }
+
+    enum Hasher {
+        None,
+        Crc(u32),
+        Blake(Box<Blake2sp>),
+    }
+
+    impl Hasher {
+        fn update(&mut self, data: &[u8]) {
+            match self {
+                Self::None => {}
+                Self::Crc(c) => *c = crate::crc::crc32_append(*c, data),
+                Self::Blake(b) => b.update(data),
+            }
+        }
+    }
+
+    /// Read position in a member's packed data.
+    struct SrcState {
+        part: usize,
+        off: u64,
+        cipher: Option<Cipher>,
+    }
+
+    struct PackedSrc<'a> {
+        dev: &'a mut dyn BlockDevice,
+        vols: &'a mut [Box<dyn BlockDevice>],
+        parts: &'a [Part],
+        st: &'a mut SrcState,
+    }
+
+    impl PackedSrc<'_> {
+        fn raw(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let mut got = 0usize;
+            while got < buf.len() {
+                let Some(p) = self.parts.get(self.st.part) else {
+                    break;
+                };
+                let left = p.len - self.st.off;
+                if left == 0 {
+                    self.st.part += 1;
+                    self.st.off = 0;
+                    continue;
+                }
+                let n = left.min((buf.len() - got) as u64) as usize;
+                let at = p
+                    .off
+                    .checked_add(self.st.off)
+                    .ok_or_else(|| corrupt("data offset overflows"))?;
+                let dev: &mut dyn BlockDevice = match p.vol {
+                    0 => &mut *self.dev,
+                    v => self
+                        .vols
+                        .get_mut(v - 1)
+                        .ok_or_else(|| corrupt("volume index"))?
+                        .as_mut(),
+                };
+                dev.read_at(at, &mut buf[got..got + n])?;
+                got += n;
+                self.st.off += n as u64;
+            }
+            Ok(got)
+        }
+    }
+
+    impl Src for PackedSrc<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let block = self.st.cipher.as_ref().map_or(1, Cipher::block);
+            let want = buf.len() / block * block;
+            let n = self.raw(&mut buf[..want])?;
+            if let Some(c) = self.st.cipher.as_mut() {
+                // A trailing partial block (damaged data) passes through.
+                c.decrypt(&mut buf[..n / block * block])?;
+            }
+            Ok(n)
+        }
+    }
+
+    /// The forward decode cursor: one solid chain, decoded up to some
+    /// point of one of its members.
+    struct Live {
+        chain: usize,
+        member: usize,
+        dec: Dec,
+        src: SrcState,
+        out: Vec<u8>,
+        out_at: usize,
+        /// Bytes of the member decoded so far (clipped to its size).
+        produced: u64,
+        /// Bytes of the member handed to the reader or skipped.
+        delivered: u64,
+        /// The decoder reached the end of the member's packed data.
+        done: bool,
+        hasher: Hasher,
+        checked: bool,
+        hash_key: Option<[u8; 32]>,
+        excess: u64,
+        /// Why the member cannot be completed; reported once the bytes
+        /// that did decode have been read.
+        fail: Option<Error>,
+    }
+
+    pub fn open(dev: &mut dyn BlockDevice, opts: RarOptions) -> Result<(ArchiveIndex, State)> {
+        let RarOptions {
+            password,
+            mut volumes,
+            max_dictionary,
+        } = opts;
+        if volumes.len() > MAX_VOLUMES {
+            return Err(Error::InvalidArgument("rar: too many volumes".into()));
+        }
+        let mut st = State {
+            info: RarInfo::default(),
+            files: HashMap::new(),
+            members: Vec::new(),
+            links: HashMap::new(),
+            vols: Vec::new(),
+            password,
+            max_dict: max_dictionary.unwrap_or(DEFAULT_MAX_DICT),
+            live: None,
+            rebuilds: 0,
+            keys5: Vec::new(),
+            keys3: Vec::new(),
+        };
+        let mut index = ArchiveIndex::new("rar");
+
+        // Parse every volume; `order` lists (device index, volume).
+        let mut parsed: Vec<(usize, Volume)> = Vec::new();
+        let mut format = None;
+        for i in 0..=volumes.len() {
+            let d: &mut dyn BlockDevice = match i {
+                0 => &mut *dev,
+                n => volumes[n - 1].as_mut(),
+            };
+            let Some((off, fmt)) = hdr::find_signature(d)? else {
+                if i == 0 {
+                    return Ok((index, st));
+                }
+                return Err(Error::InvalidImage(format!(
+                    "rar: extra volume {i} is not a RAR archive"
+                )));
+            };
+            if i == 0 {
+                st.info.offset = off;
+                format = Some(fmt);
+            } else if format != Some(fmt) {
+                return Err(Error::InvalidImage(format!(
+                    "rar: extra volume {i} is a different RAR format than the first"
+                )));
+            }
+            let pw = st.password.clone();
+            let vol = match fmt {
+                Format::Old => hdr::parse_old(d, off)?,
+                Format::V4 => hdr::parse4(d, off, pw.as_deref())?,
+                Format::V5 => {
+                    let mut keys = |p: &str, salt: &[u8; 16], lg2: u8| st.keys5(p, salt, lg2);
+                    hdr::parse5(d, off, pw.as_deref(), &mut keys)?
+                }
+            };
+            parsed.push((i, vol));
+        }
+        st.vols = std::mem::take(&mut volumes);
+        // RAR 5 volumes say which one they are. Older ones do not: RAR 3+
+        // flags the first volume, and before that the first volume is the
+        // only one that does not open with the continuation of a file. That
+        // matters because sorted file names put `.r00` ahead of `.rar`. The
+        // other volumes keep the order they were given in.
+        if parsed.iter().all(|(_, v)| v.number.is_some()) {
+            parsed.sort_by_key(|(_, v)| v.number);
+        } else {
+            let head = parsed.iter().position(|(_, v)| v.first_volume).or_else(|| {
+                let mut heads = parsed
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, v))| v.files.first().is_some_and(|f| !f.split_before))
+                    .map(|(i, _)| i);
+                match (heads.next(), heads.next()) {
+                    (Some(only), None) => Some(only),
+                    _ => None,
+                }
+            });
+            if let Some(h) = head
+                && h != 0
+            {
+                let v = parsed.remove(h);
+                parsed.insert(0, v);
+            }
+        }
+        if let Some((_, first)) = parsed.iter().find(|(i, _)| *i == 0) {
+            st.info.format = match format {
+                Some(Format::Old) => 1,
+                Some(Format::V4) => 4,
+                _ => 5,
+            };
+            st.info.solid = first.solid;
+            st.info.multi_volume = first.is_volume;
+            st.info.new_numbering = first.new_numbering;
+            st.info.encrypted_headers = first.headers_encrypted;
+        }
+
+        // Stitch split files together and build the solid chains.
+        let mut raws: Vec<RawFile> = Vec::new();
+        let mut open_tail: Option<usize> = None;
+        let mut last_packed: Option<usize> = None;
+        let mut more_follow = false;
+        for (vi, (dev_idx, vol)) in parsed.into_iter().enumerate() {
+            more_follow = vol.more_volumes;
+            for (fi, f) in vol.files.into_iter().enumerate() {
+                let part = Part {
+                    vol: dev_idx,
+                    off: f.data_off,
+                    len: f.pack_size,
+                };
+                if f.split_before {
+                    if let Some(m) = open_tail.take()
+                        && fi == 0
+                        && raws[m].name == f.name
+                    {
+                        let mem = &mut st.members[m];
+                        mem.parts.push(part);
+                        mem.hash = f.hash;
+                        // Only the last part's header describes the file's
+                        // checksum (earlier parts carry the checksum of
+                        // their packed bytes), so its checksum flags win;
+                        // the cipher parameters are those of the first part.
+                        if let (
+                            Some(Crypt::Rar50 { check, tweak, .. }),
+                            Some(Crypt::Rar50 {
+                                check: c2,
+                                tweak: t2,
+                                ..
+                            }),
+                        ) = (mem.crypt.as_mut(), f.crypt.as_ref())
+                        {
+                            *tweak = *t2;
+                            if check.is_none() {
+                                *check = *c2;
+                            }
+                        }
+                        mem.unp_size = f.unp_size;
+                        mem.open_ended = f.split_after;
+                        if f.split_after {
+                            open_tail = Some(m);
+                        }
+                        continue;
+                    }
+                    if vi == 0 {
+                        st.info.missing_volumes = true;
+                    }
+                }
+                open_tail = None;
+                let idx = st.members.len();
+                let has_data = !f.stored && matches!(f.kind, EntryKind::Regular);
+                let mut chain = idx;
+                let mut solid = false;
+                if has_data {
+                    if f.solid
+                        && let Some(p) = last_packed
+                        && same_decoder(st.members[p].family, f.family)
+                    {
+                        solid = true;
+                        chain = st.members[p].chain;
+                        st.members[p].next = Some(idx);
+                    }
+                    last_packed = Some(idx);
+                }
+                let dict = f.dict;
+                st.members.push(Member {
+                    parts: vec![part],
+                    unp_size: f.unp_size,
+                    stored: f.stored,
+                    family: f.family,
+                    solid,
+                    chain,
+                    next: None,
+                    chain_dict: dict,
+                    hash: f.hash,
+                    crypt: f.crypt.clone(),
+                    headless: f.split_before,
+                    open_ended: f.split_after,
+                });
+                if chain != idx {
+                    let head = &mut st.members[chain];
+                    head.chain_dict = head.chain_dict.max(dict);
+                }
+                if f.split_after {
+                    open_tail = Some(idx);
+                }
+                raws.push(f);
+            }
+        }
+        if more_follow || st.members.iter().any(|m| m.open_ended || m.headless) {
+            st.info.missing_volumes = true;
+        }
+
+        // Index entries. Link targets stored as data are read now.
+        let mut pending_links: Vec<(String, LinkKind, String)> = Vec::new();
+        for (m, f) in raws.iter().enumerate() {
+            let path = crate::fs::archive::tree::normalise_path(&f.name);
+            if path == "/" {
+                continue;
+            }
+            let mem = &st.members[m];
+            let packed: u64 = mem.parts.iter().map(|p| p.len).sum();
+            let locator = DataLocator {
+                offset: mem.parts.first().map_or(0, |p| p.off),
+                compressed_len: packed,
+                uncompressed_len: mem.unp_size.unwrap_or(0),
+                method: Method::Stored,
+                crypto: Crypto::None,
+                crc32: match mem.hash {
+                    Hash::Crc32(c) if mem.crypt.is_none() => Some(c),
+                    _ => None,
+                },
+            };
+            let mut e = match f.kind {
+                EntryKind::Dir => ArchiveEntry::dir(path.clone()),
+                _ => ArchiveEntry::regular(path.clone(), locator),
+            };
+            e.kind = f.kind;
+            e.mode = f.mode;
+            e.uid = f.uid.unwrap_or(0);
+            e.gid = f.gid.unwrap_or(0);
+            e.mtime = f.mtime;
+            e.atime = f.atime;
+            e.ctime = f.ctime;
+            match (&f.link, f.kind) {
+                (Some((LinkKind::Symlink, target)), _) => {
+                    e.link_target = Some(target.clone());
+                    e.data = None;
+                }
+                (Some((kind, target)), _) => {
+                    e.link_target = Some(target.clone());
+                    pending_links.push((path.clone(), *kind, target.clone()));
+                }
+                (None, EntryKind::Symlink) if f.link_in_data => {
+                    e.data = None;
+                    e.link_target = st.read_small(dev, m, hdr::MAX_LINK).ok().map(|b| {
+                        String::from_utf8_lossy(&b)
+                            .trim_end_matches('\0')
+                            .to_owned()
+                    });
+                }
+                (None, EntryKind::Regular) => {
+                    st.files.insert(path.clone(), m);
+                }
+                _ => e.data = None,
+            }
+            index.push(e);
+        }
+
+        // Hard links and file copies read their target's data.
+        let mut groups: HashMap<usize, Vec<String>> = HashMap::new();
+        for (path, kind, target) in pending_links {
+            let target = crate::fs::archive::tree::normalise_path(&target);
+            let Some(&m) = st.files.get(&target) else {
+                continue;
+            };
+            st.files.insert(path.clone(), m);
+            if kind == LinkKind::HardLink {
+                let g = groups.entry(m).or_insert_with(|| vec![target.clone()]);
+                g.push(path);
+            }
+        }
+        for paths in groups.into_values() {
+            let Some(first) = paths.first() else {
+                continue;
+            };
+            let inode = index
+                .entries()
+                .iter()
+                .position(|e| &e.path == first)
+                .map_or(0, |i| i as u32 + 1);
+            let nlink = paths.len() as u32;
+            for p in paths {
+                st.links.insert(p, Link { inode, nlink });
+            }
+        }
+        // Give linked entries their target's size.
+        let sizes: HashMap<String, u64> = st
+            .files
+            .iter()
+            .map(|(p, &m)| (p.clone(), st.members[m].unp_size.unwrap_or(0)))
+            .collect();
+        let mut fixed = ArchiveIndex::new("rar");
+        for e in index.entries() {
+            let mut e = e.clone();
+            if e.link_target.is_some()
+                && let (Some(d), Some(&size)) = (e.data.as_mut(), sizes.get(&e.path))
+            {
+                d.uncompressed_len = size;
+            }
+            fixed.push(e);
+        }
+        st.live = None;
+        Ok((fixed, st))
+    }
+
+    fn same_decoder(a: Family, b: Family) -> bool {
+        matches!(
+            (a, b),
+            (Family::V15, Family::V15)
+                | (Family::V20, Family::V20)
+                | (Family::V29, Family::V29)
+                | (Family::V50 { .. }, Family::V50 { .. })
+        )
+    }
+
+    impl State {
+        fn keys5(&mut self, password: &str, salt: &[u8; 16], lg2: u8) -> Result<Rar5Keys> {
+            if let Some((_, k)) = self.keys5.iter().find(|(id, _)| id == &(*salt, lg2)) {
+                return Ok(k.clone());
+            }
+            let k = crypt::rar5_kdf(password.as_bytes(), salt, lg2)?;
+            if self.keys5.len() >= KEY_CACHE {
+                self.keys5.remove(0);
+            }
+            self.keys5.push(((*salt, lg2), k.clone()));
+            Ok(k)
+        }
+
+        fn keys3(&mut self, password: &str, salt: Option<[u8; 8]>) -> ([u8; 16], [u8; 16]) {
+            if let Some((_, k)) = self.keys3.iter().find(|(s, _)| *s == salt) {
+                return *k;
+            }
+            let k = crypt::rar3_kdf(password, salt.as_ref());
+            if self.keys3.len() >= KEY_CACHE {
+                self.keys3.remove(0);
+            }
+            self.keys3.push((salt, k));
+            k
+        }
+
+        /// Refuse members that cannot be read at all, before a handle is
+        /// handed out.
+        pub fn check_readable(&self, m: usize) -> Result<()> {
+            let mem = self.members.get(m).ok_or_else(|| corrupt("member index"))?;
+            if mem.headless {
+                return Err(Error::InvalidArgument(
+                    "rar: member starts in an earlier volume that was not supplied".into(),
+                ));
+            }
+            if mem.open_ended {
+                return Err(Error::InvalidArgument(
+                    "rar: member continues in a later volume that was not supplied".into(),
+                ));
+            }
+            if mem.crypt.is_some() && self.password.is_none() {
+                return Err(needs_password());
+            }
+            if let Family::Unknown(v) = mem.family
+                && !mem.stored
+            {
+                return Err(Error::Unsupported(format!(
+                    "rar: compression version {v} is not supported"
+                )));
+            }
+            Ok(())
+        }
+
+        fn cipher_for(&mut self, m: usize) -> Result<(Option<Cipher>, Option<[u8; 32]>)> {
+            let Some(c) = self.members[m].crypt.clone() else {
+                return Ok((None, None));
+            };
+            let pw = self.password.clone().ok_or_else(needs_password)?;
+            Ok(match c {
+                Crypt::Rar13 => (Some(Cipher::rar13(pw.as_bytes())), None),
+                Crypt::Rar15 => (Some(Cipher::rar15(pw.as_bytes())), None),
+                Crypt::Rar20 => (Some(Cipher::rar20(pw.as_bytes())), None),
+                Crypt::Rar30 { salt } => {
+                    let (key, iv) = self.keys3(&pw, salt);
+                    (Some(Cipher::aes128(&key, &iv)?), None)
+                }
+                Crypt::Rar50 {
+                    salt,
+                    iv,
+                    lg2,
+                    check,
+                    tweak,
+                } => {
+                    if lg2 == u8::MAX {
+                        return Err(Error::Unsupported(
+                            "rar: unknown RAR 5 encryption version".into(),
+                        ));
+                    }
+                    let k = self.keys5(&pw, &salt, lg2)?;
+                    if let Some(c) = check
+                        && c != k.check
+                    {
+                        return Err(wrong_password());
+                    }
+                    (
+                        Some(Cipher::aes256(&k.key, &iv)?),
+                        tweak.then_some(k.hash_key),
+                    )
+                }
+            })
+        }
+
+        fn new_decoder(&self, chain: usize) -> Result<Dec> {
+            let head = &self.members[chain];
+            if head.stored {
+                return Ok(Dec::Store);
+            }
+            Ok(match head.family {
+                Family::V15 => Dec::V15(Box::new(Unpack15::new())),
+                Family::V20 => Dec::V20(Box::new(Unpack20::new())),
+                Family::V29 => Dec::V29(Box::new(Unpack29::new())),
+                Family::V50 { .. } => Dec::V50(Box::new(Unpack50::new(
+                    head.chain_dict.max(0x2_0000),
+                    self.max_dict,
+                ))),
+                Family::Unknown(v) => {
+                    return Err(Error::Unsupported(format!(
+                        "rar: compression version {v} is not supported"
+                    )));
+                }
+            })
+        }
+
+        /// Point the cursor at the start of member `m`, which is either the
+        /// head of its chain or the successor of the member just decoded.
+        fn start_member(&mut self, m: usize) -> Result<()> {
+            let (cipher, hash_key) = self.cipher_for(m)?;
+            let mem = &self.members[m];
+            let size = mem.unp_size.unwrap_or(u64::MAX);
+            let hasher = match mem.hash {
+                Hash::None => Hasher::None,
+                Hash::Crc32(_) => Hasher::Crc(0),
+                Hash::Blake2sp(_) => Hasher::Blake(Box::new(Blake2sp::new())),
+            };
+            let solid = mem.solid;
+            let family = mem.family;
+            let live = self.live.as_mut().ok_or_else(|| corrupt("no cursor"))?;
+            match &mut live.dec {
+                Dec::Store => {}
+                Dec::V15(d) => d.begin(size, solid),
+                Dec::V20(d) => d.begin(size, solid),
+                Dec::V29(d) => d.begin(solid),
+                Dec::V50(d) => d.begin(solid, matches!(family, Family::V50 { wide: true })),
+            }
+            live.member = m;
+            live.src = SrcState {
+                part: 0,
+                off: 0,
+                cipher,
+            };
+            live.out.clear();
+            live.out_at = 0;
+            live.produced = 0;
+            live.delivered = 0;
+            live.done = false;
+            live.hasher = hasher;
+            live.checked = false;
+            live.hash_key = hash_key;
+            live.excess = 0;
+            live.fail = None;
+            Ok(())
+        }
+
+        fn rebuild(&mut self, chain: usize) -> Result<()> {
+            // Free the old dictionary before allocating the next.
+            self.live = None;
+            let dec = self.new_decoder(chain)?;
+            self.live = Some(Live {
+                chain,
+                member: chain,
+                dec,
+                src: SrcState {
+                    part: 0,
+                    off: 0,
+                    cipher: None,
+                },
+                out: Vec::new(),
+                out_at: 0,
+                produced: 0,
+                delivered: 0,
+                done: false,
+                hasher: Hasher::None,
+                checked: false,
+                hash_key: None,
+                excess: 0,
+                fail: None,
+            });
+            self.rebuilds += 1;
+            self.start_member(chain)
+        }
+
+        fn verify(mem: &Member, l: &mut Live) -> Result<()> {
+            let bad = || {
+                if mem.crypt.is_some() {
+                    Error::InvalidImage(
+                        "rar: checksum mismatch (wrong password or damaged data)".into(),
+                    )
+                } else {
+                    Error::InvalidImage("rar: checksum mismatch (damaged data)".into())
+                }
+            };
+            match (&mem.hash, std::mem::replace(&mut l.hasher, Hasher::None)) {
+                (Hash::Crc32(want), Hasher::Crc(got)) => {
+                    let got = match &l.hash_key {
+                        Some(k) => crypt::rar5_tweak_crc(k, got),
+                        None => got,
+                    };
+                    if *want != got { Err(bad()) } else { Ok(()) }
+                }
+                (Hash::Blake2sp(want), Hasher::Blake(b)) => {
+                    let got = b.finish();
+                    let got = match &l.hash_key {
+                        Some(k) => crypt::rar5_tweak_blake(k, &got),
+                        None => got,
+                    };
+                    if *want != got { Err(bad()) } else { Ok(()) }
+                }
+                _ => Ok(()),
+            }
+        }
+
+        /// Decode the next chunk of the current member into `live.out`.
+        fn pump(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+            let res = self.pump_inner(dev);
+            if res.is_err() {
+                self.live = None;
+            }
+            res
+        }
+
+        fn pump_inner(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+            let State {
+                members,
+                vols,
+                live,
+                ..
+            } = self;
+            let l = live.as_mut().ok_or_else(|| corrupt("no cursor"))?;
+            let mem = members.get(l.member).ok_or_else(|| corrupt("member"))?;
+            let size = mem.unp_size.unwrap_or(u64::MAX);
+            l.out.clear();
+            l.out_at = 0;
+            let mut src = PackedSrc {
+                dev,
+                vols,
+                parts: &mem.parts,
+                st: &mut l.src,
+            };
+            let res = match &mut l.dec {
+                Dec::Store => {
+                    l.out.resize(STORE_CHUNK, 0);
+                    src.read(&mut l.out).map(|n| {
+                        l.out.truncate(n);
+                        n == 0
+                    })
+                }
+                Dec::V15(d) => d.run(&mut src, &mut l.out),
+                Dec::V20(d) => d.run(&mut src, &mut l.out),
+                Dec::V29(d) => d.run(&mut src, &mut l.out),
+                Dec::V50(d) => d.run(&mut src, &mut l.out),
+            };
+            match res {
+                Ok(done) => l.done = done,
+                // Whatever follows a complete member (cipher padding, a
+                // damaged trailer) does not concern its data.
+                Err(_) if l.produced >= size => {
+                    l.out.clear();
+                    l.done = true;
+                }
+                Err(e) => {
+                    l.fail = Some(e);
+                    l.done = true;
+                }
+            }
+            let room = size - l.produced;
+            if l.out.len() as u64 > room {
+                l.excess += l.out.len() as u64 - room;
+                l.out.truncate(room as usize);
+                if l.excess > MAX_EXCESS {
+                    return Err(corrupt("data continues past the member's declared size"));
+                }
+            }
+            l.hasher.update(&l.out);
+            l.produced += l.out.len() as u64;
+            if (l.done || l.produced >= size) && !l.checked && l.fail.is_none() {
+                l.checked = true;
+                if mem.unp_size.is_some() && l.produced < size {
+                    l.fail = Some(corrupt("packed data ends before the member is complete"));
+                } else if let Err(e) = Self::verify(mem, l) {
+                    l.fail = Some(e);
+                }
+            }
+            Ok(())
+        }
+
+        /// Bring the cursor to offset `off` of member `m`.
+        fn position(&mut self, dev: &mut dyn BlockDevice, m: usize, off: u64) -> Result<()> {
+            let chain = self.members.get(m).ok_or_else(|| corrupt("member"))?.chain;
+            let reusable = matches!(&self.live, Some(l) if l.chain == chain
+                && (l.member < m || (l.member == m && l.delivered <= off)));
+            if !reusable {
+                self.rebuild(chain)?;
+            }
+            loop {
+                let l = self.live.as_mut().ok_or_else(|| corrupt("no cursor"))?;
+                if l.member == m {
+                    break;
+                }
+                if let Some(e) = l.fail.take() {
+                    self.live = None;
+                    return Err(e);
+                }
+                if !l.done {
+                    self.pump(dev)?;
+                    continue;
+                }
+                let next = self.members[l.member]
+                    .next
+                    .ok_or_else(|| corrupt("solid chain"))?;
+                if let Err(e) = self.start_member(next) {
+                    self.live = None;
+                    return Err(e);
+                }
+            }
+            loop {
+                let l = self.live.as_mut().ok_or_else(|| corrupt("no cursor"))?;
+                if l.delivered >= off {
+                    return Ok(());
+                }
+                let avail = (l.out.len() - l.out_at) as u64;
+                if avail == 0 {
+                    let size = self.members[m].unp_size.unwrap_or(u64::MAX);
+                    if let Some(e) = l.fail.take() {
+                        self.live = None;
+                        return Err(e);
+                    }
+                    if l.done || l.produced >= size {
+                        return Ok(());
+                    }
+                    self.pump(dev)?;
+                    continue;
+                }
+                let n = avail.min(off - l.delivered);
+                l.out_at += n as usize;
+                l.delivered += n;
+            }
+        }
+
+        /// Read member `m` at offset `off`. Returns 0 at end of file.
+        pub fn read_at(
+            &mut self,
+            dev: &mut dyn BlockDevice,
+            m: usize,
+            off: u64,
+            buf: &mut [u8],
+        ) -> Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            // A member that could not be completed (truncated, damaged,
+            // checksum mismatch) reports that once the reader has consumed
+            // the bytes that did decode, instead of a clean end of file.
+            if let Some(l) = self.live.as_mut()
+                && l.member == m
+                && l.delivered == off
+                && l.out_at >= l.out.len()
+                && let Some(e) = l.fail.take()
+            {
+                self.live = None;
+                return Err(e);
+            }
+            let mem = self.members.get(m).ok_or_else(|| corrupt("member"))?;
+            let size = mem.unp_size.unwrap_or(u64::MAX);
+            if off >= size {
+                return Ok(0);
+            }
+            // Stored, unencrypted data is addressable directly; only a
+            // read that runs from the start goes through the cursor (and
+            // so through the checksum).
+            let at_cursor =
+                matches!(&self.live, Some(l) if l.member == m && l.delivered == off && off != 0);
+            if mem.stored && mem.crypt.is_none() && off != 0 && !at_cursor {
+                return self.read_stored(dev, m, off, buf);
+            }
+            self.position(dev, m, off)?;
+            loop {
+                let l = self.live.as_mut().ok_or_else(|| corrupt("no cursor"))?;
+                let avail = l.out.len() - l.out_at;
+                if avail > 0 {
+                    let n = avail.min(buf.len());
+                    buf[..n].copy_from_slice(&l.out[l.out_at..l.out_at + n]);
+                    l.out_at += n;
+                    l.delivered += n as u64;
+                    return Ok(n);
+                }
+                if let Some(e) = l.fail.take() {
+                    self.live = None;
+                    return Err(e);
+                }
+                if l.done || l.produced >= size {
+                    return Ok(0);
+                }
+                self.pump(dev)?;
+            }
+        }
+
+        fn read_stored(
+            &mut self,
+            dev: &mut dyn BlockDevice,
+            m: usize,
+            off: u64,
+            buf: &mut [u8],
+        ) -> Result<usize> {
+            let State { members, vols, .. } = self;
+            let mem = &members[m];
+            let size = mem.unp_size.unwrap_or(u64::MAX);
+            let want = (buf.len() as u64).min(size - off) as usize;
+            // Find the part holding `off`.
+            let mut skip = off;
+            let mut part = 0usize;
+            while let Some(p) = mem.parts.get(part) {
+                if skip < p.len {
+                    break;
+                }
+                skip -= p.len;
+                part += 1;
+            }
+            let mut st = SrcState {
+                part,
+                off: skip,
+                cipher: None,
+            };
+            PackedSrc {
+                dev,
+                vols,
+                parts: &mem.parts,
+                st: &mut st,
+            }
+            .raw(&mut buf[..want])
+        }
+
+        /// Read a whole small member (a link target stored as data).
+        pub fn read_small(
+            &mut self,
+            dev: &mut dyn BlockDevice,
+            m: usize,
+            max: u64,
+        ) -> Result<Vec<u8>> {
+            self.check_readable(m)?;
+            let size = self.members[m].unp_size.unwrap_or(max).min(max) as usize;
+            let mut out = vec![0u8; size];
+            let mut got = 0usize;
+            while got < size {
+                let n = self.read_at(dev, m, got as u64, &mut out[got..])?;
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            out.truncate(got);
+            Ok(out)
+        }
+
+        /// Decode member `m` once to learn a size its header omits.
+        pub fn measure(&mut self, dev: &mut dyn BlockDevice, m: usize) -> Result<u64> {
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut total = 0u64;
+            loop {
+                let n = self.read_at(dev, m, total, &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+            }
+            if let Some(mem) = self.members.get_mut(m) {
+                mem.unp_size = Some(total);
+            }
+            Ok(total)
+        }
+
+        #[cfg(test)]
+        pub fn cursor(&self) -> Option<(usize, u64, bool)> {
+            self.live.as_ref().map(|l| (l.member, l.produced, l.done))
+        }
+    }
+
+    /// Seekable reader over one member, decoding through the archive's
+    /// cursor on demand.
+    pub struct Handle<'a> {
+        st: &'a mut State,
+        dev: &'a mut dyn BlockDevice,
+        member: usize,
+        pos: u64,
+        len: Option<u64>,
+    }
+
+    impl<'a> Handle<'a> {
+        pub fn new(
+            st: &'a mut State,
+            dev: &'a mut dyn BlockDevice,
+            member: usize,
+            len: Option<u64>,
+        ) -> Self {
+            Self {
+                st,
+                dev,
+                member,
+                pos: 0,
+                len,
+            }
+        }
+    }
+
+    impl Read for Handle<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.cur.read(buf)
+            let n = self
+                .st
+                .read_at(self.dev, self.member, self.pos, buf)
+                .map_err(|e| match e {
+                    Error::Io(e) => e,
+                    e => io::Error::new(io::ErrorKind::InvalidData, e.to_string()),
+                })?;
+            self.pos += n as u64;
+            Ok(n)
         }
     }
-    impl io::Seek for MemHandle {
-        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
-            self.cur.seek(pos)
+
+    impl Seek for Handle<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let len = self.len.unwrap_or(0) as i128;
+            let target = match pos {
+                SeekFrom::Start(n) => n as i128,
+                SeekFrom::Current(d) => self.pos as i128 + d as i128,
+                SeekFrom::End(d) => len + d as i128,
+            };
+            if !(0..=u64::MAX as i128).contains(&target) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "rar: seek before the start of the file",
+                ));
+            }
+            self.pos = target as u64;
+            Ok(self.pos)
         }
     }
-    impl crate::fs::FileReadHandle for MemHandle {
+
+    impl crate::fs::FileReadHandle for Handle<'_> {
         fn len(&self) -> u64 {
-            self.len
+            self.len.unwrap_or(0)
         }
     }
 }
@@ -913,9 +1454,10 @@ mod tests {
         arc.extend_from_slice(&[0u8; 4]);
         arc.extend_from_slice(&[2, 5, 0]); // end-of-archive block
         let mut dev = Counting::new(dev_from(&arc));
-        let p = imp::scan(&mut dev).unwrap();
-        assert_eq!(p.files.len(), 300);
-        assert!(dev.reads <= 4, "scan read {} times", dev.reads);
+        let fs = RarFs::open(&mut dev).unwrap();
+        assert_eq!(fs.st.files.len(), 300);
+        // One read finds the signature; the scan itself takes a few more.
+        assert!(dev.reads <= 5, "scan read {} times", dev.reads);
         assert_eq!(read_file(&arc, "/f123").unwrap(), b"member 123\n");
         assert_eq!(read_file(&arc, "/f299").unwrap(), b"member 299\n");
     }
@@ -975,7 +1517,7 @@ mod tests {
         );
     }
 
-    /// Compressed (`-m3`) archive — exercises the `compcol::rar5` decoder.
+    /// Compressed (`-m3`) archive.
     #[test]
     fn compressed_archive_round_trip() {
         let arc = include_bytes!("testdata/comp5.rar");
@@ -1011,7 +1553,7 @@ mod tests {
     }
 
     /// Solid archive: the second member (`lorem.txt`) continues the first's
-    /// LZ window, so it now decodes correctly via the shared cursor.
+    /// LZ window, so it decodes through the shared cursor.
     #[test]
     fn solid_two_member_round_trip() {
         let arc = include_bytes!("testdata/solid5.rar");
@@ -1088,9 +1630,13 @@ mod tests {
             assert_eq!(out, want, "mismatch for {name}");
         }
         // One build for the group; the cursor advanced straight through.
-        assert_eq!(fs.rebuilds, 1, "group should decode exactly once in order");
-        let live = fs.live.as_ref().unwrap();
-        assert_eq!(live.out_pos, fs.groups[live.group].total);
+        assert_eq!(
+            fs.st.rebuilds, 1,
+            "group should decode exactly once in order"
+        );
+        let (member, produced, _) = fs.st.cursor().unwrap();
+        assert_eq!(member, fs.st.files["/gamma.txt"]);
+        assert_eq!(produced, gamma().len() as u64);
 
         // A backward read (earlier member) now forces exactly one rebuild.
         let mut r = fs.read_file(&mut dev, Path::new("/alpha.txt")).unwrap();
@@ -1098,7 +1644,7 @@ mod tests {
         r.read_to_end(&mut out).unwrap();
         drop(r);
         assert_eq!(out, alpha());
-        assert_eq!(fs.rebuilds, 2, "backward seek should rebuild once");
+        assert_eq!(fs.st.rebuilds, 2, "backward seek should rebuild once");
     }
 
     /// Cross-check the solid fixture against the reference `unrar`.
@@ -1124,5 +1670,213 @@ mod tests {
                 "reader vs unrar mismatch for {name}"
             );
         }
+    }
+
+    #[test]
+    fn volume_names_follow_both_schemes() {
+        assert_eq!(
+            next_volume_name("a.part1.rar", true).unwrap(),
+            "a.part2.rar"
+        );
+        assert_eq!(
+            next_volume_name("a.part09.rar", true).unwrap(),
+            "a.part10.rar"
+        );
+        assert_eq!(next_volume_name("a.rar", false).unwrap(), "a.r00");
+        assert_eq!(next_volume_name("a.r00", false).unwrap(), "a.r01");
+        assert_eq!(next_volume_name("a.r99", false).unwrap(), "a.s00");
+    }
+
+    /// Read every member of `arc` and report how often each decoder path
+    /// ran.
+    fn paths_hit(
+        arc: &[u8],
+        password: Option<&str>,
+    ) -> std::collections::BTreeMap<&'static str, u32> {
+        let _ = rar_bits::probe::take();
+        let mut dev = dev_from(arc);
+        let mut fs = RarFs::open_with_password(&mut dev, password).unwrap();
+        let mut files: Vec<String> = fs.st.files.keys().cloned().collect();
+        files.sort();
+        for f in files {
+            let mut r = fs.read_file(&mut dev, Path::new(&f)).unwrap();
+            let mut out = Vec::new();
+            r.read_to_end(&mut out).unwrap();
+        }
+        rar_bits::probe::take()
+    }
+
+    /// The integration tests (`tests/rar.rs`) compare these fixtures with
+    /// their inputs; this pins down that each one really contains the
+    /// filter or coder it is there to cover, which the public API cannot
+    /// show.
+    #[test]
+    fn fixtures_exercise_the_paths_they_are_there_for() {
+        macro_rules! fx {
+            ($name:literal) => {
+                (
+                    $name,
+                    &include_bytes!(concat!("../../../tests/rar_", $name))[..],
+                )
+            };
+        }
+        let cases: &[((&str, &[u8]), &[&str])] = &[
+            // RAR 5: all four filters.
+            (fx!("v5_filters.rar"), &["v50.delta", "v50.e8"]),
+            (fx!("v5_e8.rar"), &["v50.e8"]),
+            (fx!("v5_m5.rar"), &["v50.e8e9"]),
+            (fx!("v5_arm.rar"), &["v50.arm"]),
+            // RAR 3.x/4.x: the six standard filter programs.
+            (fx!("v4_filters.rar"), &["v29.audio", "v29.delta", "v29.e8"]),
+            (fx!("v4_e8.rar"), &["v29.e8"]),
+            (fx!("v4_m5.rar"), &["v29.e8e9"]),
+            (fx!("v4_delta.rar"), &["v29.delta"]),
+            (fx!("v4_rgb.rar"), &["v29.rgb"]),
+            (fx!("v4_itanium.rar"), &["v29.itanium"]),
+            // PPMd: fresh models, a model continued into the next solid
+            // member, and an arena small enough to be exhausted.
+            (fx!("v4_ppmd.rar"), &["v29.ppm_block"]),
+            (fx!("v4_r393_ppmd.rar"), &["v29.ppm_block"]),
+            (
+                fx!("v4_ppmd_solid.rar"),
+                &["v29.ppm_block", "v29.ppm_continue"],
+            ),
+            (fx!("v4_ppmd_arena.rar"), &["v29.ppm_block", "ppmd.glue"]),
+            // RAR 2.0 multimedia blocks, RAR 1.5 literal-run mode.
+            (fx!("r20mm.rar"), &["v20.audio_tables"]),
+            (fx!("r20mms.rar"), &["v20.audio_tables"]),
+            (fx!("r15sol.rar"), &["v15.literal_run"]),
+        ];
+        for ((name, arc), want) in cases {
+            let hit = paths_hit(arc, None);
+            for w in *want {
+                assert!(
+                    hit.contains_key(w),
+                    "{name}: {w} not exercised; ran {hit:?}"
+                );
+            }
+            if *name == "v4_ppmd_arena.rar" {
+                // One start plus at least one restart on exhaustion.
+                assert!(hit["ppmd.restart"] >= 2, "{hit:?}");
+            }
+        }
+    }
+
+    /// `rar -oi` stores a duplicate file as a reference: both names read
+    /// the one member. The hard link in the same archive does too.
+    #[test]
+    fn file_references_share_their_target_member() {
+        let arc = include_bytes!("../../../tests/rar_v5_links.rar");
+        let mut dev = dev_from(arc);
+        let fs = RarFs::open(&mut dev).unwrap();
+        let text = fs.st.files["/text.txt"];
+        assert_eq!(fs.st.files["/hard-to-text"], text);
+        assert_eq!(fs.st.files["/copy-of-text.txt"], text);
+        assert_eq!(fs.st.links.len(), 2);
+    }
+
+    /// RAR 5 header for a stored file, hand-built (vints all below 128);
+    /// the header CRC of unencrypted headers is not checked.
+    fn rar5_stored(name: &str, body: &[u8], extra: &[u8]) -> Vec<u8> {
+        // type 2, flags (extra | data), extra size, data size, file flags
+        // 0, unpacked size, attributes, compression info 0, host OS 1.
+        let n = body.len() as u8;
+        let mut hdr = vec![2u8, 0x03, extra.len() as u8, n, 0, n, 0, 0, 1];
+        hdr.push(name.len() as u8);
+        hdr.extend_from_slice(name.as_bytes());
+        hdr.extend_from_slice(extra);
+        let mut out = vec![0u8; 4];
+        out.push(hdr.len() as u8);
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Hand-built: `rar` on the fixture host records owner names only, so
+    /// the numeric form of the owner record is covered by a crafted header.
+    #[test]
+    fn numeric_owner_ids_are_read() {
+        let mut arc = b"Rar!\x1A\x07\x01\x00".to_vec();
+        // Record size 6, type 6 (owner), flags 0x0F: user name "u", group
+        // name "g", uid 100, gid 50.
+        let owner = [8u8, 6, 0x0F, 1, b'u', 1, b'g', 100, 50];
+        arc.extend_from_slice(&rar5_stored("owned", b"data", &owner));
+        arc.extend_from_slice(&rar5_stored("plain", b"more", &[]));
+        let mut dev = dev_from(&arc);
+        let mut fs = RarFs::open(&mut dev).unwrap();
+        let a = fs.getattr(&mut dev, Path::new("/owned")).unwrap();
+        assert_eq!((a.uid, a.gid), (100, 50));
+        let b = fs.getattr(&mut dev, Path::new("/plain")).unwrap();
+        assert_eq!((b.uid, b.gid), (0, 0));
+        assert_eq!(read_file(&arc, "/owned").unwrap(), b"data");
+        assert_eq!(read_file(&arc, "/plain").unwrap(), b"more");
+    }
+
+    /// Hand-built RAR 1.3/1.4 (`RE~^`) archive with one stored member. No
+    /// tool that writes this format could be obtained, so this only shows
+    /// the container layout is parsed as documented; the RAR 1.3 cipher
+    /// and the format's packed members have no reference fixture.
+    #[test]
+    fn rar13_container_layout() {
+        let body = b"stored in the oldest layout\n";
+        let name = b"OLD.TXT";
+        let mut arc = b"RE~^".to_vec();
+        arc.extend_from_slice(&7u16.to_le_bytes()); // main header size
+        arc.push(0); // archive flags
+        arc.extend_from_slice(&(body.len() as u32).to_le_bytes()); // packed
+        arc.extend_from_slice(&(body.len() as u32).to_le_bytes()); // unpacked
+        arc.extend_from_slice(&0u16.to_le_bytes()); // checksum (not verified)
+        arc.extend_from_slice(&(21 + name.len() as u16).to_le_bytes());
+        arc.extend_from_slice(&0x5264_28C4u32.to_le_bytes()); // DOS time
+        arc.push(0x20); // attributes
+        arc.push(0); // flags
+        arc.push(2); // version
+        arc.push(name.len() as u8);
+        arc.push(0); // method: stored
+        arc.extend_from_slice(name);
+        arc.extend_from_slice(body);
+        let mut dev = dev_from(&arc);
+        let mut fs = RarFs::open(&mut dev).unwrap();
+        assert_eq!(fs.info().format, 1);
+        let names: Vec<_> = fs
+            .list(&mut dev, Path::new("/"))
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.name, e.size))
+            .collect();
+        assert_eq!(names, [("OLD.TXT".to_owned(), body.len() as u64)]);
+        assert_eq!(read_file(&arc, "/OLD.TXT").unwrap(), body);
+    }
+
+    /// Hand-built: the reference tools always fill in the unpacked size
+    /// (even for data piped in), so the "size unknown" flag of RAR 5 is
+    /// covered by a crafted header. The size is found by reading.
+    #[test]
+    fn unknown_unpacked_size_is_measured() {
+        use std::io::{Seek, SeekFrom};
+        let body = b"a member whose header does not say how long it is";
+        let mut arc = b"Rar!\x1A\x07\x01\x00".to_vec();
+        // type 2, flags (data), data size, file flags 0x08 (size unknown),
+        // unpacked size 0, attributes 0, compression info 0, host OS 1.
+        let hdr = [2u8, 0x02, body.len() as u8, 0x08, 0, 0, 0, 1, 1, b'u'];
+        arc.extend_from_slice(&[0u8; 4]);
+        arc.push(hdr.len() as u8);
+        arc.extend_from_slice(&hdr);
+        arc.extend_from_slice(body);
+        assert_eq!(read_file(&arc, "/u").unwrap(), body);
+        let mut dev = dev_from(&arc);
+        let mut fs = RarFs::open(&mut dev).unwrap();
+        let mut h = fs.open_file_ro(&mut dev, Path::new("/u")).unwrap();
+        assert_eq!(h.len(), body.len() as u64);
+        h.seek(SeekFrom::Start(9)).unwrap();
+        let mut rest = Vec::new();
+        h.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, &body[9..]);
+    }
+
+    #[test]
+    fn handle_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<RarFs>();
     }
 }

@@ -868,7 +868,7 @@ impl AnyFs {
             )),
             #[cfg(feature = "rar")]
             FsKind::Rar => Ok(Self::Archive(
-                Box::new(RarFs::open(dev)?),
+                Box::new(RarFs::open_with_password(dev, password)?),
                 FsKind::Rar,
                 "rar",
             )),
