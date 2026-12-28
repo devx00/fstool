@@ -85,6 +85,44 @@ pub const F2FS_INLINE_DATA: u8 = 0x02;
 pub const F2FS_INLINE_DENTRY: u8 = 0x04;
 pub const F2FS_INLINE_XATTR: u8 = 0x01;
 pub const F2FS_DATA_EXIST: u8 = 0x08;
+/// The inode opens `i_addr` with `i_extra_isize` bytes of extra
+/// attributes.
+pub const F2FS_EXTRA_ATTR: u8 = 0x20;
+/// The unused blocks of this file's compressed clusters were released.
+pub const F2FS_COMPRESS_RELEASED: u8 = 0x80;
+
+/// Slots the inline xattr area takes without `flexible_inline_xattr`
+/// (`DEFAULT_INLINE_XATTR_ADDRS`).
+pub const DEFAULT_INLINE_XATTR_ADDRS: u16 = 50;
+
+/// Bits in `i_advise`.
+pub const FADVISE_ENCRYPT_BIT: u8 = 0x04;
+pub const FADVISE_VERITY_BIT: u8 = 0x40;
+
+/// Bits in `i_flags`.
+pub const F2FS_COMPR_FL: u32 = 0x0000_0004;
+pub const F2FS_CASEFOLD_FL: u32 = 0x4000_0000;
+
+/// `i_compress_algorithm` values.
+pub const COMPRESS_LZO: u8 = 0;
+pub const COMPRESS_LZ4: u8 = 1;
+pub const COMPRESS_ZSTD: u8 = 2;
+pub const COMPRESS_LZORLE: u8 = 3;
+/// Bit in `i_compress_flag`: each cluster carries a CRC of its payload.
+pub const COMPRESS_CHKSUM: u16 = 0x0001;
+
+/// Superblock `feature` bits.
+pub const F2FS_FEATURE_ENCRYPT: u32 = 0x0001;
+pub const F2FS_FEATURE_EXTRA_ATTR: u32 = 0x0008;
+pub const F2FS_FEATURE_FLEXIBLE_INLINE_XATTR: u32 = 0x0040;
+pub const F2FS_FEATURE_CASEFOLD: u32 = 0x1000;
+pub const F2FS_FEATURE_COMPRESSION: u32 = 0x2000;
+
+/// Node-block footer size; a direct node's addresses and an xattr
+/// node's payload stop there.
+pub const NODE_FOOTER_SIZE: usize = 24;
+/// Longest file name.
+pub const F2FS_NAME_LEN: usize = 255;
 
 /// Checkpoint flag bits. Values per `include/linux/f2fs_fs.h` in the
 /// kernel master tree (every flag here matches the canonical value).
@@ -100,11 +138,20 @@ pub const CP_TRIMMED_FLAG: u32 = 0x0000_0100;
 pub const CP_NOCRC_RECOVERY_FLAG: u32 = 0x0000_0200;
 pub const CP_LARGE_NAT_BITMAP_FLAG: u32 = 0x0000_0400;
 
-/// Reserved/special block addresses. Anything `>= 1` and `< NEW_ADDR`
-/// is a real allocation; the two specials below mark "not yet on disk"
-/// (data is in the inode's inline area) and "explicit hole".
+/// Reserved/special block addresses (`fs/f2fs/f2fs.h`). `NULL_ADDR` is
+/// a hole; `NEW_ADDR` a block reserved but not yet written (it reads as
+/// zeros; compressed clusters also use it for the slots compression
+/// saved); `COMPRESS_ADDR` marks the first slot of a compressed cluster.
 pub const NULL_ADDR: u32 = 0;
-pub const NEW_ADDR: u32 = u32::MAX - 1;
+pub const NEW_ADDR: u32 = u32::MAX;
+pub const COMPRESS_ADDR: u32 = u32::MAX - 1;
+
+/// Whether `addr` names an on-disk block rather than one of the special
+/// values (`__is_valid_data_blkaddr`).
+#[inline]
+pub fn is_valid_data_addr(addr: u32) -> bool {
+    !matches!(addr, NULL_ADDR | NEW_ADDR | COMPRESS_ADDR)
+}
 
 /// Standard POSIX type bits in `i_mode`.
 pub const S_IFMT: u16 = 0xF000;

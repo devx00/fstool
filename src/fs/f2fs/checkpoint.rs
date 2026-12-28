@@ -130,30 +130,31 @@ impl Checkpoint {
         }
     }
 
-    /// Read + validate a single CP head block + the NAT journal that
-    /// follows it.
+    /// Read + validate a single CP pack: its head block, the copy of the
+    /// head that closes the pack, and the NAT journal in between.
     fn try_load(dev: &mut dyn BlockDevice, sb: &Superblock, head_blkaddr: u32) -> Result<Self> {
         let bs = sb.block_size() as u64;
-        let mut head = vec![0u8; F2FS_BLKSIZE];
-        dev.read_at(head_blkaddr as u64 * bs, &mut head)?;
+        let head = read_cp_block(dev, bs, head_blkaddr)?;
         let cp = decode_cp_head(&head, head_blkaddr)?;
 
-        // The CRC lives at the byte offset given by the on-disk
-        // `checksum_offset` field (at +0xA4). `get_checkpoint_version()`
-        // rejects anything outside
-        // `[CP_MIN_CHKSUM_OFFSET, CP_CHKSUM_OFFSET]`.
-        let crc_off = u32::from_le_bytes(head[0xA4..0xA8].try_into().unwrap()) as usize;
-        if !(CP_MIN_CHKSUM_OFFSET..=CP_CHKSUM_OFFSET).contains(&crc_off) {
-            return Err(crate::Error::InvalidImage(format!(
-                "f2fs: cp@{head_blkaddr}: checksum_offset {crc_off} out of range"
-            )));
-        }
-        let want = u32::from_le_bytes(head[crc_off..crc_off + 4].try_into().unwrap());
-        let got = cp_chksum(&head, crc_off);
-        if got != want {
-            return Err(crate::Error::InvalidImage(format!(
-                "f2fs: cp@{head_blkaddr}: crc mismatch (want {want:08x}, got {got:08x})"
-            )));
+        // A pack is only valid when the block that closes it carries
+        // the same version (`validate_checkpoint`): a checkpoint torn
+        // mid-write has a fresh head and a stale or foreign tail. Every
+        // pack mkfs or the kernel writes is longer than two blocks; a
+        // shorter one has no separate closing block to compare, and one
+        // longer than a segment (only this crate's tiny test geometries)
+        // has its tail inside the other pack.
+        let total = cp.cp_pack_total_block_count;
+        if total > 2 && total <= sb.blocks_per_seg() {
+            let tail_blk = head_blkaddr
+                .checked_add(total - 1)
+                .ok_or_else(|| crate::Error::InvalidImage("f2fs: cp pack overflow".into()))?;
+            let tail = read_cp_block(dev, bs, tail_blk)?;
+            if tail[..8] != head[..8] {
+                return Err(crate::Error::InvalidImage(format!(
+                    "f2fs: cp@{head_blkaddr}: head and tail versions differ (torn checkpoint)"
+                )));
+            }
         }
 
         // The NAT journal lives in the pack's first summary block
@@ -181,6 +182,30 @@ impl Checkpoint {
     pub fn nat_journal_lookup(&self, nid: u32) -> Option<NatJournalEntry> {
         self.nat_journal.iter().copied().find(|e| e.nid == nid)
     }
+}
+
+/// Read one checkpoint block (a pack's head or its closing copy) and
+/// check its CRC. The CRC lives at the byte offset given by the on-disk
+/// `checksum_offset` field (at +0xA4); `get_checkpoint_version()`
+/// rejects anything outside `[CP_MIN_CHKSUM_OFFSET, CP_CHKSUM_OFFSET]`.
+fn read_cp_block(dev: &mut dyn BlockDevice, bs: u64, blk: u32) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; F2FS_BLKSIZE];
+    dev.read_at(blk as u64 * bs, &mut buf)?;
+    let r32 = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+    let crc_off = r32(0xA4) as usize;
+    if !(CP_MIN_CHKSUM_OFFSET..=CP_CHKSUM_OFFSET).contains(&crc_off) {
+        return Err(crate::Error::InvalidImage(format!(
+            "f2fs: cp@{blk}: checksum_offset {crc_off} out of range"
+        )));
+    }
+    let want = r32(crc_off);
+    let got = cp_chksum(&buf, crc_off);
+    if got != want {
+        return Err(crate::Error::InvalidImage(format!(
+            "f2fs: cp@{blk}: crc mismatch (want {want:08x}, got {got:08x})"
+        )));
+    }
+    Ok(buf)
 }
 
 /// Decode the leading region of a CP head block. The block is 4 KiB.

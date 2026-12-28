@@ -2,34 +2,51 @@
 //!
 //! ## Status
 //!
-//! Read-only. Implemented:
+//! Reading is complete for 4 KiB-block volumes:
 //!
 //! - Both superblock copies parsed; we accept whichever validates.
-//! - Live checkpoint pack picked by version + CRC32 over the head block.
+//! - Live checkpoint pack picked by version, with the CRC32 of both the
+//!   head and the trailing block of each pack checked.
 //! - NAT lookups: checkpoint NAT journal first, then on-disk NAT pages
 //!   from whichever pack the checkpoint nominated.
-//! - Inode block decoded (mode, size, inline flags, i_addr, i_nid).
-//! - Directory walk: regular 4 KiB dentry blocks and the inline-dentry
-//!   path for tiny dirs.
-//! - File streaming via [`F2fs::open_file_reader`], honouring
-//!   `INLINE_DATA` and the full direct → indirect → triple-indirect
-//!   chain. Block reads are 4 KiB at a time; nothing larger than a node
-//!   block is ever buffered.
+//! - Every inode layout: `extra_attr`, inline xattrs (fixed or
+//!   `flexible_inline_xattr` sized), inline data, inline dentries.
+//! - Directory walk: dentry blocks and inline dentries, hashed lookups.
+//! - File streaming via [`F2fs::open_file_reader`] through the full
+//!   direct → indirect → triple-indirect chain.
+//! - Compressed files (LZO, LZ4/LZ4HC, zstd, LZO-RLE; cluster sizes
+//!   4..256 blocks; per-cluster checksums) — see `compress.rs`. The
+//!   LZO, LZ4 and zstd codecs sit behind the crate's `lzo`, `lz4` and
+//!   `zstd` features.
+//! - fscrypt-encrypted files, directories and symlinks, policy v1 and
+//!   v2, once the master key is supplied ([`F2fs::add_master_key`],
+//!   [`F2fs::add_master_key_with_descriptor`], [`OpenOptions`]).
+//!   Without the key a directory lists the kernel's no-key names (which
+//!   resolve), and reading contents or symlink targets fails with a
+//!   message naming the key.
+//! - Multi-device volumes: [`F2fs::open_with`] takes the further
+//!   devices in superblock-table order.
+//! - Symlinks, device numbers, extended attributes (POSIX ACLs in the
+//!   `getxattr` layout), statfs.
 //!
-//! ## Unsupported (returned as [`crate::Error::Unsupported`])
+//! ## Unsupported
 //!
-//! - Encryption (`f2fs_encryption_v2`).
-//! - File-level compression (lzo / lz4 / zstd).
-//! - Quota inodes, project quotas.
-//! - Hard-link namespace traversal beyond `parent → name → inode`.
-//! - Crash-recovery / fsync roll-forward replay.
-//! - Writing anything (log-structured writes are a follow-up).
+//! - Block sizes other than 4 KiB (16 KiB-page builds).
+//! - Crash-recovery / fsync roll-forward replay: the volume is read as
+//!   of its last checkpoint.
+//! - fs-verity Merkle trees are not checked (contents read normally).
+//! - Case-insensitive lookup in casefolded directories folds with
+//!   Rust's Unicode lowercase mapping rather than the kernel's UTF-8
+//!   12.1 casefold + NFD tables; exact-case names always resolve.
+//! - Writing to an existing image (only a handle from
+//!   [`F2fs::format`] can be written).
 //!
 //! ## References
 //!
 //! - <https://docs.kernel.org/filesystems/f2fs.html>
 //! - "F2FS: A New File System for Flash Storage" — Lee et al., USENIX
 //!   FAST '15.
+//! - `include/linux/f2fs_fs.h`, `fs/f2fs/f2fs.h` for the on-disk layout.
 //!
 //! ## Implementation files
 //!
@@ -39,9 +56,13 @@
 //! - [`inode`]: inode + direct/indirect node block decoders.
 //! - [`dir`]: dentry block + inline-dentry walker.
 //! - [`mod@file`]: data-block resolver and streaming `Read`er.
+//! - `compress`: compressed clusters. `xattr`: extended attributes.
+//!   `device`: multi-device address translation.
 
 pub mod checkpoint;
+mod compress;
 pub mod constants;
+mod device;
 pub mod dir;
 pub mod file;
 pub mod format;
@@ -51,11 +72,14 @@ pub mod rw;
 pub mod size_plan;
 pub mod superblock;
 pub mod write;
+mod xattr;
 
 use std::io::Read;
+use std::sync::Mutex;
 
 use crate::Result;
 use crate::block::BlockDevice;
+use crate::fs::fscrypt;
 
 pub use file::FileReader;
 pub use format::{FormatOpts, Geometry, plan_geometry};
@@ -63,13 +87,13 @@ pub use superblock::{F2FS_MAGIC, SB_OFFSET_BACKUP, SB_OFFSET_PRIMARY, Superblock
 pub use write::Writer;
 
 use checkpoint::Checkpoint;
-use constants::{F2FS_BLKSIZE, S_IFDIR, S_IFMT, S_IFREG};
+use constants::{
+    F2FS_BLKSIZE, F2FS_CASEFOLD_FL, F2FS_NAME_LEN, NAT_ENTRY_PER_BLOCK, NODE_FOOTER_SIZE, S_IFDIR,
+    S_IFLNK, S_IFMT, S_IFREG, is_valid_data_addr,
+};
+use device::Span;
 use dir::{RawDentry, decode_dentry_block, decode_inline_dentries};
-use inode::{F2fsInode, decode_inode_block};
-
-/// Offset of `i_dir_level` in an inode block: 92 bytes of fixed fields,
-/// then the 255-byte `i_name`.
-const I_DIR_LEVEL_OFFSET: usize = 92 + 255;
+use inode::{F2fsInode, decode_inode_block_with};
 
 /// Probe for either F2FS superblock copy.
 pub fn probe(dev: &mut dyn BlockDevice) -> Result<bool> {
@@ -85,6 +109,94 @@ pub fn probe(dev: &mut dyn BlockDevice) -> Result<bool> {
     Ok(u32::from_le_bytes(head) == F2FS_MAGIC)
 }
 
+/// A raw fscrypt master key to unlock encrypted files with.
+#[derive(Clone)]
+pub struct MasterKey {
+    /// The key bytes (16..=64) as given to `fscryptctl add_key` or the
+    /// kernel keyring.
+    pub raw: Vec<u8>,
+    /// For v1 policies: the 8-byte descriptor the policies name the key
+    /// by. `None` registers the key for v2 policies, under the
+    /// identifier derived from the key itself.
+    pub descriptor: Option<[u8; 8]>,
+}
+
+/// What [`F2fs::open_with`] needs that the image cannot supply.
+#[derive(Default)]
+pub struct OpenOptions {
+    /// The further devices of a multi-device volume, in the order of
+    /// the superblock device table (the device passed to `open_with`
+    /// itself is the first row).
+    pub extra_devices: Vec<Box<dyn BlockDevice>>,
+    /// fscrypt master keys.
+    pub master_keys: Vec<MasterKey>,
+}
+
+/// How an encryption policy names its master key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyKey {
+    /// v1 `master_key_descriptor`.
+    Descriptor([u8; 8]),
+    /// v2 `master_key_identifier`.
+    Identifier([u8; 16]),
+}
+
+/// The fscrypt policy of an encrypted inode ([`F2fs::encryption_policy`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncryptionPolicy {
+    /// Policy version, 1 or 2.
+    pub version: u8,
+    /// `FSCRYPT_MODE_*` of file contents (1 AES-256-XTS, 5
+    /// AES-128-CBC-ESSIV, 7 SM4-XTS, 9 Adiantum).
+    pub contents_mode: u8,
+    /// `FSCRYPT_MODE_*` of file names (4 AES-256-CTS-CBC, 6
+    /// AES-128-CTS-CBC, 8 SM4-CTS-CBC, 9 Adiantum, 10 AES-256-HCTR2).
+    pub filenames_mode: u8,
+    /// `FSCRYPT_POLICY_FLAGS_*`: padding in bits 0..2, `DIRECT_KEY`
+    /// 0x04, `IV_INO_LBLK_64` 0x08, `IV_INO_LBLK_32` 0x10.
+    pub flags: u8,
+    /// The master key the policy names.
+    pub master_key: PolicyKey,
+    /// Whether that key has been supplied.
+    pub unlocked: bool,
+}
+
+/// Encryption state of one inode.
+enum Crypt {
+    Plain,
+    /// Encrypted, master key absent.
+    Locked(fscrypt::Context),
+    Unlocked(Box<fscrypt::FileKey>),
+}
+
+/// What a directory lookup compares on-disk names against.
+enum Want {
+    /// The stored bytes (the ciphertext in an unlocked encrypted
+    /// directory).
+    Raw(Vec<u8>),
+    /// A no-key name of a locked directory.
+    Nokey(fscrypt::NokeyName),
+}
+
+fn locked_error(what: &str, ctx: &fscrypt::Context) -> crate::Error {
+    let (kind, how) = match ctx.key {
+        fscrypt::KeyRef::Descriptor(_) => ("descriptor", "F2fs::add_master_key_with_descriptor"),
+        fscrypt::KeyRef::Identifier(_) => ("identifier", "F2fs::add_master_key"),
+    };
+    crate::Error::Unsupported(format!(
+        "f2fs: {what} is encrypted (fscrypt v{} policy, master key {kind} {}) and that key \
+         was not supplied; add it with {how}",
+        ctx.version,
+        ctx.key.hex()
+    ))
+}
+
+/// Case folding for lookups in casefolded directories (an approximation
+/// of the kernel's UTF-8 casefold, exact for ASCII).
+fn fold(name: &[u8]) -> String {
+    String::from_utf8_lossy(name).to_lowercase()
+}
+
 /// Mounted F2FS volume.
 ///
 /// The struct caches the superblock and checkpoint pack at open time so
@@ -96,18 +208,87 @@ pub struct F2fs {
     sb: Superblock,
     cp: Checkpoint,
     pub(crate) writer: Option<Writer>,
+    /// fscrypt master keys supplied so far.
+    keys: fscrypt::MasterKeys,
+    /// The further devices of a multi-device volume. Behind a lock
+    /// because the `&self` read methods need to read from them.
+    extras: Mutex<Vec<Box<dyn BlockDevice>>>,
+    /// [`device::device_bounds`]; empty for a single-device volume.
+    bounds: Vec<u64>,
 }
 
 impl F2fs {
     /// Open the volume read-only and lock in the live checkpoint pack.
+    /// A multi-device volume or one with encrypted files needs
+    /// [`Self::open_with`] (or, for keys, [`Self::add_master_key`]).
     pub fn open(dev: &mut dyn BlockDevice) -> Result<Self> {
+        Self::open_with(dev, OpenOptions::default())
+    }
+
+    /// [`Self::open`] with the inputs the image cannot supply itself.
+    pub fn open_with(dev: &mut dyn BlockDevice, opts: OpenOptions) -> Result<Self> {
         let sb = superblock::load(dev)?;
-        let cp = Checkpoint::load(dev, &sb)?;
-        Ok(Self {
+        let bounds = device::device_bounds(&sb)?;
+        let mut extras = opts.extra_devices;
+        if extras.len() + 1 != bounds.len().max(1) {
+            let paths: Vec<&str> = sb.devices.iter().map(|d| d.path.as_str()).collect();
+            return Err(crate::Error::InvalidArgument(format!(
+                "f2fs: the volume spans {} device(s){}{} but {} extra device(s) were supplied; \
+                 pass the others, in table order, through F2fs::open_with",
+                bounds.len().max(1),
+                if paths.is_empty() { "" } else { ": " },
+                paths.join(", "),
+                extras.len()
+            )));
+        }
+        let mut start = 0u64;
+        for (i, &end) in bounds.iter().enumerate() {
+            let have = match i.checked_sub(1) {
+                None => dev.total_size(),
+                Some(e) => extras.get(e).map_or(0, |d| d.total_size()),
+            };
+            if have < end - start {
+                return Err(crate::Error::InvalidImage(format!(
+                    "f2fs: device {i} of the volume is {have} bytes, its table row needs {}",
+                    end - start
+                )));
+            }
+            start = end;
+        }
+        let cp = Checkpoint::load(&mut Span::new(dev, &mut extras, &bounds), &sb)?;
+        let mut me = Self {
             sb,
             cp,
             writer: None,
-        })
+            keys: fscrypt::MasterKeys::new(),
+            extras: Mutex::new(extras),
+            bounds,
+        };
+        for k in &opts.master_keys {
+            match k.descriptor {
+                Some(d) => me.add_master_key_with_descriptor(d, &k.raw)?,
+                None => {
+                    me.add_master_key(&k.raw)?;
+                }
+            }
+        }
+        Ok(me)
+    }
+
+    /// Supply a raw fscrypt master key (16..=64 bytes) for v2 policies.
+    /// Returns the key identifier those policies carry.
+    pub fn add_master_key(&mut self, raw: &[u8]) -> Result<[u8; 16]> {
+        self.keys.add(raw)
+    }
+
+    /// Supply a raw fscrypt master key for v1 policies, under the 8-byte
+    /// descriptor they name it by (see [`Self::encryption_policy`]).
+    pub fn add_master_key_with_descriptor(
+        &mut self,
+        descriptor: [u8; 8],
+        raw: &[u8],
+    ) -> Result<()> {
+        self.keys.add_with_descriptor(descriptor, raw)
     }
 
     /// Format `dev` as a fresh F2FS volume and return a handle ready for
@@ -152,6 +333,9 @@ impl F2fs {
                 next_free_nid: 0,
             },
             writer: Some(writer),
+            keys: fscrypt::MasterKeys::new(),
+            extras: Mutex::new(Vec::new()),
+            bounds: Vec::new(),
         };
         me.flush(dev)?;
         me.cp = Checkpoint::load(dev, &me.sb)?;
@@ -266,24 +450,74 @@ impl F2fs {
         &self.cp
     }
 
-    /// Resolve a posix-style path (`/a/b/c`) to its node id, starting at
-    /// the root.
-    pub fn resolve_path(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<u32> {
-        let mut ino = self.sb.root_ino;
-        if path == "/" || path.is_empty() {
-            return Ok(ino);
+    /// Filesystem totals as `statfs(2)` reports them for the mounted
+    /// volume (kernel `f2fs_statfs`, with no mount-time reservations).
+    pub fn stats(&self) -> crate::fs::StatFs {
+        let user = self.cp.user_block_count;
+        let free = user.saturating_sub(self.cp.valid_block_count);
+        let nat_blocks = ((self.sb.segment_count_nat / 2) as u64) << self.sb.log_blocks_per_seg;
+        let nodes = (nat_blocks * NAT_ENTRY_PER_BLOCK as u64).saturating_sub(3);
+        let (inodes, inodes_free) = if nodes > user {
+            (user, free)
+        } else {
+            (
+                nodes,
+                nodes
+                    .saturating_sub(self.cp.valid_node_count as u64)
+                    .min(free),
+            )
+        };
+        crate::fs::StatFs {
+            block_size: self.sb.block_size(),
+            blocks: self
+                .sb
+                .block_count
+                .saturating_sub(self.sb.segment0_blkaddr as u64),
+            blocks_free: free,
+            blocks_avail: free,
+            inodes,
+            inodes_free,
+            name_max: F2FS_NAME_LEN as u32,
         }
-        for comp in path.trim_matches('/').split('/') {
+    }
+
+    /// Run `f` against the volume's whole block address space: `dev`
+    /// itself for a single-device volume, `dev` followed by the extra
+    /// devices otherwise.
+    fn with_dev<R>(
+        &self,
+        dev: &mut dyn BlockDevice,
+        f: impl FnOnce(&mut dyn BlockDevice) -> Result<R>,
+    ) -> Result<R> {
+        if self.bounds.is_empty() {
+            return f(dev);
+        }
+        let mut extras = self.extras.lock().map_err(|_| {
+            crate::Error::InvalidArgument("f2fs: a reader of this volume panicked".into())
+        })?;
+        f(&mut Span::new(dev, &mut extras, &self.bounds))
+    }
+
+    /// Resolve a posix-style path (`/a/b/c`) to its node id, starting at
+    /// the root. In an encrypted directory whose key is absent, the
+    /// components are the no-key names [`Self::list_path`] returns.
+    pub fn resolve_path(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<u32> {
+        self.with_dev(dev, |dev| self.resolve_on(dev, path))
+    }
+
+    fn resolve_on(&self, dev: &mut dyn BlockDevice, path: &str) -> Result<u32> {
+        let mut ino = self.sb.root_ino;
+        for comp in path.split('/') {
             if comp.is_empty() {
                 continue;
             }
-            let (inode_block, inode) = self.read_inode(dev, ino)?;
+            let (inode_block, inode) = self.inode_on(dev, ino)?;
             if inode.mode & S_IFMT != S_IFDIR {
                 return Err(crate::Error::InvalidArgument(format!(
                     "f2fs: '{path}': '{comp}' parent is not a directory"
                 )));
             }
-            let Some(found) = self.lookup_in_dir(dev, &inode, &inode_block, comp.as_bytes())?
+            let Some(found) = self.lookup_on(dev, ino, &inode, &inode_block, comp.as_bytes())?
             else {
                 return Err(crate::Error::InvalidArgument(format!(
                     "f2fs: '{path}': '{comp}' not found"
@@ -298,11 +532,101 @@ impl F2fs {
     /// (needed for the inline-dentry / inline-data payload area) and the
     /// decoded metadata view.
     pub fn read_inode(&self, dev: &mut dyn BlockDevice, nid: u32) -> Result<(Vec<u8>, F2fsInode)> {
+        self.with_dev(dev, |dev| self.inode_on(dev, nid))
+    }
+
+    fn inode_on(&self, dev: &mut dyn BlockDevice, nid: u32) -> Result<(Vec<u8>, F2fsInode)> {
+        let buf = self.node_block_on(dev, nid)?;
+        let flexible = self.sb.feature & constants::F2FS_FEATURE_FLEXIBLE_INLINE_XATTR != 0;
+        let inode = decode_inode_block_with(&buf, flexible)?;
+        Ok((buf, inode))
+    }
+
+    fn node_block_on(&self, dev: &mut dyn BlockDevice, nid: u32) -> Result<Vec<u8>> {
         let addr = nat::lookup_node(dev, &self.sb, &self.cp, nid)?;
         let mut buf = vec![0u8; F2FS_BLKSIZE];
         dev.read_at(addr.block as u64 * self.sb.block_size() as u64, &mut buf)?;
-        let inode = decode_inode_block(&buf)?;
-        Ok((buf, inode))
+        Ok(buf)
+    }
+
+    /// Every xattr entry of an inode, internal ones included.
+    fn raw_xattrs_on(
+        &self,
+        dev: &mut dyn BlockDevice,
+        inode: &F2fsInode,
+        inode_block: &[u8],
+    ) -> Result<Vec<xattr::RawXattr>> {
+        let mut stream = inode.inline_xattr_region(inode_block).to_vec();
+        if inode.xattr_nid != 0 {
+            let node = self.node_block_on(dev, inode.xattr_nid)?;
+            stream.extend_from_slice(&node[..F2FS_BLKSIZE - NODE_FOOTER_SIZE]);
+        }
+        xattr::parse(&stream)
+    }
+
+    /// Encryption state of inode `ino`.
+    fn crypt_on(
+        &self,
+        dev: &mut dyn BlockDevice,
+        ino: u32,
+        inode: &F2fsInode,
+        inode_block: &[u8],
+    ) -> Result<Crypt> {
+        if !inode.is_encrypted() {
+            return Ok(Crypt::Plain);
+        }
+        let raw = self
+            .raw_xattrs_on(dev, inode, inode_block)?
+            .into_iter()
+            .find(|x| x.index == xattr::INDEX_ENCRYPTION && x.name == b"c")
+            .ok_or_else(|| {
+                crate::Error::InvalidImage(format!(
+                    "f2fs: inode {ino} is marked encrypted but has no encryption context"
+                ))
+            })?;
+        let ctx = fscrypt::Context::parse(&raw.value)?;
+        Ok(match self.keys.unlock(&ctx, ino as u64, &self.sb.uuid)? {
+            Some(key) => Crypt::Unlocked(Box::new(key)),
+            None => Crypt::Locked(ctx),
+        })
+    }
+
+    /// The fscrypt policy of the file or directory at `path`, `None`
+    /// when it is not encrypted. Tells which master key to supply.
+    pub fn encryption_policy(
+        &self,
+        dev: &mut dyn BlockDevice,
+        path: &str,
+    ) -> Result<Option<EncryptionPolicy>> {
+        self.with_dev(dev, |dev| {
+            let ino = self.resolve_on(dev, path)?;
+            let (block, inode) = self.inode_on(dev, ino)?;
+            if !inode.is_encrypted() {
+                return Ok(None);
+            }
+            let raw = self
+                .raw_xattrs_on(dev, &inode, &block)?
+                .into_iter()
+                .find(|x| x.index == xattr::INDEX_ENCRYPTION && x.name == b"c")
+                .ok_or_else(|| {
+                    crate::Error::InvalidImage(format!(
+                        "f2fs: inode {ino} is marked encrypted but has no encryption context"
+                    ))
+                })?;
+            let ctx = fscrypt::Context::parse(&raw.value)?;
+            let unlocked = self.keys.unlock(&ctx, ino as u64, &self.sb.uuid)?.is_some();
+            Ok(Some(EncryptionPolicy {
+                version: ctx.version,
+                contents_mode: ctx.contents_mode,
+                filenames_mode: ctx.filenames_mode,
+                flags: ctx.flags,
+                master_key: match ctx.key {
+                    fscrypt::KeyRef::Descriptor(d) => PolicyKey::Descriptor(d),
+                    fscrypt::KeyRef::Identifier(i) => PolicyKey::Identifier(i),
+                },
+                unlocked,
+            }))
+        })
     }
 
     /// Find `name` in a directory and return its inode number.
@@ -310,47 +634,111 @@ impl F2fs {
     /// Block dentries are looked up the way the kernel's `f2fs_find_entry`
     /// does: only the hash bucket the name falls in, level by level up to
     /// `i_current_depth` — a couple of blocks per level instead of the
-    /// whole directory. A name the buckets don't hold (a casefolded or
-    /// encrypted directory, or an image laid out by a tool that ignores
+    /// whole directory. The hash is the TEA hash of the stored name (the
+    /// ciphertext in an encrypted directory), of the folded name in a
+    /// casefolded one, the keyed SipHash of the folded name in an
+    /// encrypted+casefolded one, and the hash a no-key name carries in a
+    /// locked one. A name the buckets don't hold (a non-ASCII name in a
+    /// casefolded directory, or an image laid out by a tool that ignores
     /// the hash) falls back to a full scan, so results never differ from
     /// [`Self::list_inode`].
-    fn lookup_in_dir(
+    fn lookup_on(
         &self,
         dev: &mut dyn BlockDevice,
+        ino: u32,
         inode: &F2fsInode,
         inode_block: &[u8],
         name: &[u8],
     ) -> Result<Option<u32>> {
-        let find = |entries: Vec<RawDentry>| entries.into_iter().find(|e| e.name == name);
+        let crypt = self.crypt_on(dev, ino, inode, inode_block)?;
+        let casefold = inode.flags & F2FS_CASEFOLD_FL != 0;
+        let dots = name == b"." || name == b"..";
+        // The folded form the hash of a casefolded directory is taken
+        // over; only ASCII folds without the kernel's tables.
+        let folded = (casefold && name.is_ascii()).then(|| name.to_ascii_lowercase());
+        let (want, hash) = match &crypt {
+            Crypt::Plain => {
+                let hash = match (&folded, casefold) {
+                    (Some(f), _) => Some(dir::f2fs_dentry_hash(f)),
+                    (None, true) => None,
+                    (None, false) => Some(dir::f2fs_dentry_hash(name)),
+                };
+                (Want::Raw(name.to_vec()), hash)
+            }
+            Crypt::Unlocked(_) if dots => (Want::Raw(name.to_vec()), Some(0)),
+            Crypt::Unlocked(key) => {
+                let Ok(ct) = key.encrypt_name(name) else {
+                    return Ok(None);
+                };
+                let hash = match (&folded, casefold) {
+                    (Some(f), _) => key.dirhash(f).map(|h| h as u32),
+                    (None, true) => None,
+                    (None, false) => Some(dir::f2fs_dentry_hash(&ct)),
+                };
+                (Want::Raw(ct), hash)
+            }
+            Crypt::Locked(_) if dots => (Want::Raw(name.to_vec()), Some(0)),
+            Crypt::Locked(_) => {
+                let Some(nk) = std::str::from_utf8(name)
+                    .ok()
+                    .and_then(fscrypt::nokey_name_decode)
+                else {
+                    return Ok(None);
+                };
+                let hash = nk.hash;
+                (Want::Nokey(nk), Some(hash))
+            }
+        };
+        let folded_name = casefold.then(|| fold(name));
+        let is_match = |e: &RawDentry| -> bool {
+            match &want {
+                Want::Nokey(nk) => nk.matches(&e.name),
+                Want::Raw(w) => {
+                    if e.name == *w {
+                        return true;
+                    }
+                    // Case-insensitive match on the plaintext name. Names
+                    // that fold alike share the dentry hash, so when the
+                    // hash is known only those entries need a closer look.
+                    let Some(target) = &folded_name else {
+                        return false;
+                    };
+                    if hash.is_some_and(|h| h != e.hash) {
+                        return false;
+                    }
+                    match &crypt {
+                        Crypt::Plain => fold(&e.name) == *target,
+                        Crypt::Unlocked(key) => key
+                            .decrypt_name(&e.name)
+                            .is_ok_and(|plain| fold(&plain) == *target),
+                        Crypt::Locked(_) => false,
+                    }
+                }
+            }
+        };
+        let find = |entries: Vec<RawDentry>| entries.into_iter().find(|e| is_match(e));
         if inode.is_inline_dentry() {
             return Ok(find(decode_inline_dentries(inode, inode_block)?).map(|e| e.ino));
         }
-        const CASEFOLD_FL: u32 = 0x4000_0000;
         let total_blocks = inode.size.div_ceil(F2FS_BLKSIZE as u64);
-        let depth = inode_block
-            .get(0x48..0x4C)
-            .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
-        let dir_level = inode_block.get(I_DIR_LEVEL_OFFSET).copied().unwrap_or(0);
-        let hashed = depth > 0
+        let depth = inode.current_depth;
+        if let Some(hash) = hash
+            && depth > 0
             && depth <= dir::MAX_DIR_HASH_DEPTH
-            && inode.flags & CASEFOLD_FL == 0
             && total_blocks <= self.sb.block_count
-            && name != b"."
-            && name != b"..";
-        if hashed {
-            let hash = dir::f2fs_dentry_hash(name);
+        {
             let mut nodes = file::NodeCache::default();
             let mut buf = vec![0u8; F2FS_BLKSIZE];
             for level in 0..depth {
-                let nbucket = dir::dir_buckets(level, dir_level);
-                let first = dir::dir_block_index(level, dir_level, hash % nbucket);
+                let nbucket = dir::dir_buckets(level, inode.dir_level);
+                let first = dir::dir_block_index(level, inode.dir_level, hash % nbucket);
                 if first >= total_blocks {
                     break;
                 }
                 let end = (first + dir::bucket_blocks(level) as u64).min(total_blocks);
                 for i in first..end {
                     let phys = file::map_block(dev, &self.sb, &self.cp, inode, i, &mut nodes)?;
-                    if phys == 0 || phys == constants::NEW_ADDR {
+                    if !is_valid_data_addr(phys) {
                         continue;
                     }
                     dev.read_at(phys as u64 * self.sb.block_size() as u64, &mut buf)?;
@@ -360,11 +748,21 @@ impl F2fs {
                 }
             }
         }
-        Ok(find(self.list_inode(dev, inode, inode_block)?).map(|e| e.ino))
+        Ok(find(self.dentries_on(dev, inode, inode_block)?).map(|e| e.ino))
     }
 
     /// List the entries of a directory inode (handles inline + block).
+    /// Names are the stored bytes: ciphertext in an encrypted directory.
     pub fn list_inode(
+        &self,
+        dev: &mut dyn BlockDevice,
+        inode: &F2fsInode,
+        inode_block: &[u8],
+    ) -> Result<Vec<RawDentry>> {
+        self.with_dev(dev, |dev| self.dentries_on(dev, inode, inode_block))
+    }
+
+    fn dentries_on(
         &self,
         dev: &mut dyn BlockDevice,
         inode: &F2fsInode,
@@ -390,7 +788,7 @@ impl F2fs {
         let mut nodes = file::NodeCache::default();
         for i in 0..total_blocks {
             let phys = file::map_block(dev, &self.sb, &self.cp, inode, i, &mut nodes)?;
-            if phys == 0 || phys == constants::NEW_ADDR {
+            if !is_valid_data_addr(phys) {
                 continue;
             }
             dev.read_at(phys as u64 * self.sb.block_size() as u64, &mut buf)?;
@@ -400,33 +798,47 @@ impl F2fs {
         Ok(out)
     }
 
-    /// List the entries at `path`.
+    /// List the entries at `path`. Names in an encrypted directory are
+    /// decrypted when its master key was supplied; otherwise they are
+    /// the no-key names the kernel shows (base64url of the dentry hash
+    /// and ciphertext), which [`Self::resolve_path`] accepts back.
     pub fn list_path(
         &mut self,
         dev: &mut dyn BlockDevice,
         path: &str,
     ) -> Result<Vec<crate::fs::DirEntry>> {
-        let ino = self.resolve_path(dev, path)?;
-        let (inode_block, inode) = self.read_inode(dev, ino)?;
-        if inode.mode & S_IFMT != S_IFDIR {
-            return Err(crate::Error::InvalidArgument(format!(
-                "f2fs: '{path}' is not a directory"
-            )));
-        }
-        let raws = self.list_inode(dev, &inode, &inode_block)?;
-        // Hide "." and ".." from user-visible listings — the on-disk
-        // entries are there for fsck.f2fs but applications normally
-        // expect them filtered out (matching `ls -A` behavior).
-        Ok(raws
-            .into_iter()
-            .filter(|d| d.name.as_slice() != b"." && d.name.as_slice() != b"..")
-            .map(|d| d.into_dir_entry())
-            .collect())
+        self.with_dev(dev, |dev| {
+            let ino = self.resolve_on(dev, path)?;
+            let (inode_block, inode) = self.inode_on(dev, ino)?;
+            if inode.mode & S_IFMT != S_IFDIR {
+                return Err(crate::Error::InvalidArgument(format!(
+                    "f2fs: '{path}' is not a directory"
+                )));
+            }
+            let crypt = self.crypt_on(dev, ino, &inode, &inode_block)?;
+            // Hide "." and ".." from user-visible listings — the on-disk
+            // entries are there for fsck.f2fs but applications normally
+            // expect them filtered out (matching `ls -A` behavior).
+            self.dentries_on(dev, &inode, &inode_block)?
+                .into_iter()
+                .filter(|d| d.name.as_slice() != b"." && d.name.as_slice() != b"..")
+                .map(|mut d| {
+                    match &crypt {
+                        Crypt::Plain => {}
+                        Crypt::Unlocked(key) => d.name = key.decrypt_name(&d.name)?,
+                        Crypt::Locked(_) => {
+                            d.name = fscrypt::nokey_name_encode(d.hash, 0, &d.name).into_bytes();
+                        }
+                    }
+                    Ok(d.into_dir_entry())
+                })
+                .collect()
+        })
     }
 
     /// Open a regular file at `path` for streaming reads. Returns a
     /// boxed `Read` borrowing both `self` (the cached SB + CP) and the
-    /// device. At most 4 KiB of file payload is buffered.
+    /// device.
     pub fn open_file_reader<'a>(
         &'a mut self,
         dev: &'a mut dyn BlockDevice,
@@ -438,21 +850,191 @@ impl F2fs {
 
     /// Like [`Self::open_file_reader`] but returns the concrete
     /// [`FileReader`] type so callers can `Seek` on it. Backs
-    /// [`crate::fs::Filesystem::open_file_ro`].
+    /// [`crate::fs::Filesystem::open_file_ro`]. An encrypted file whose
+    /// master key was not supplied is refused.
     pub fn open_file_seekable<'a>(
         &'a mut self,
         dev: &'a mut dyn BlockDevice,
         path: &str,
     ) -> Result<FileReader<'a>> {
-        let ino = self.resolve_path(dev, path)?;
-        let (inode_block, inode) = self.read_inode(dev, ino)?;
-        if inode.mode & S_IFMT != S_IFREG {
-            return Err(crate::Error::InvalidArgument(format!(
-                "f2fs: '{path}' is not a regular file"
+        let (inode_block, inode, key) = self.with_dev(dev, |dev| {
+            let ino = self.resolve_on(dev, path)?;
+            let (inode_block, inode) = self.inode_on(dev, ino)?;
+            if inode.mode & S_IFMT != S_IFREG {
+                return Err(crate::Error::InvalidArgument(format!(
+                    "f2fs: '{path}' is not a regular file"
+                )));
+            }
+            let key = match self.crypt_on(dev, ino, &inode, &inode_block)? {
+                Crypt::Plain => None,
+                Crypt::Unlocked(key) => Some(*key),
+                Crypt::Locked(ctx) => return Err(locked_error(&format!("'{path}'"), &ctx)),
+            };
+            Ok((inode_block, inode, key))
+        })?;
+        let (sb, cp) = (self.sb.clone(), self.cp.clone());
+        let extras = self.extras.get_mut().map_err(|_| {
+            crate::Error::InvalidArgument("f2fs: a reader of this volume panicked".into())
+        })?;
+        Ok(FileReader::new(
+            Span::new(dev, extras, &self.bounds),
+            sb,
+            cp,
+            inode_block,
+            inode,
+            key,
+        ))
+    }
+
+    /// The target of the symbolic link at `path`. An encrypted symlink
+    /// needs its master key, as on a mounted volume.
+    pub fn read_symlink(&mut self, dev: &mut dyn BlockDevice, path: &str) -> Result<String> {
+        self.with_dev(dev, |dev| {
+            let ino = self.resolve_on(dev, path)?;
+            let (block, inode) = self.inode_on(dev, ino)?;
+            if inode.mode & S_IFMT != S_IFLNK {
+                return Err(crate::Error::InvalidArgument(format!(
+                    "f2fs: '{path}' is not a symbolic link"
+                )));
+            }
+            let target = match self.crypt_on(dev, ino, &inode, &block)? {
+                Crypt::Locked(ctx) => return Err(locked_error(&format!("'{path}'"), &ctx)),
+                crypt => self.symlink_target_on(dev, &inode, &block, &crypt)?,
+            };
+            Ok(String::from_utf8_lossy(&target).into_owned())
+        })
+    }
+
+    /// Bytes of a symlink's target. The body is at most one block: the
+    /// inline area or logical block 0.
+    fn symlink_target_on(
+        &self,
+        dev: &mut dyn BlockDevice,
+        inode: &F2fsInode,
+        inode_block: &[u8],
+        crypt: &Crypt,
+    ) -> Result<Vec<u8>> {
+        if inode.size > F2FS_BLKSIZE as u64 {
+            return Err(crate::Error::InvalidImage(format!(
+                "f2fs: symlink body of {} bytes exceeds one block",
+                inode.size
             )));
         }
-        let _ = inode;
-        FileReader::new(dev, self.sb.clone(), self.cp.clone(), inode_block)
+        let body = if inode.is_inline_data() {
+            inode.inline_payload(inode_block).to_vec()
+        } else {
+            let phys = file::logical_to_physical(dev, &self.sb, &self.cp, inode, 0)?;
+            let mut buf = vec![0u8; F2FS_BLKSIZE];
+            if is_valid_data_addr(phys) {
+                dev.read_at(phys as u64 * self.sb.block_size() as u64, &mut buf)?;
+            }
+            buf
+        };
+        match crypt {
+            Crypt::Unlocked(key) => key.decrypt_symlink(&body),
+            _ => {
+                let mut target = body;
+                target.truncate(inode.size as usize);
+                if let Some(n) = target.iter().position(|&b| b == 0) {
+                    target.truncate(n);
+                }
+                Ok(target)
+            }
+        }
+    }
+
+    /// The extended attributes of `path` as `listxattr` / `getxattr`
+    /// show them: `user.`, `trusted.`, `security.`, `system.advise` and
+    /// the POSIX ACLs (converted to the `posix_acl_xattr` layout). The
+    /// encryption context and verity descriptor are internal and
+    /// hidden, as on a mounted volume.
+    pub fn xattrs(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &str,
+    ) -> Result<Vec<crate::fs::XattrPair>> {
+        self.with_dev(dev, |dev| {
+            let ino = self.resolve_on(dev, path)?;
+            let (block, inode) = self.inode_on(dev, ino)?;
+            Ok(self
+                .raw_xattrs_on(dev, &inode, &block)?
+                .iter()
+                .filter_map(|x| {
+                    Some(crate::fs::XattrPair {
+                        name: xattr::user_visible_name(x)?,
+                        value: xattr::user_visible_value(x),
+                    })
+                })
+                .collect())
+        })
+    }
+
+    /// `stat` of `path`.
+    pub fn attrs(&mut self, dev: &mut dyn BlockDevice, path: &str) -> Result<crate::fs::FileAttrs> {
+        use constants as c;
+        self.with_dev(dev, |dev| {
+            let ino = self.resolve_on(dev, path)?;
+            let (block, inode) = self.inode_on(dev, ino)?;
+            let kind = match inode.mode & c::S_IFMT {
+                c::S_IFREG => crate::fs::EntryKind::Regular,
+                c::S_IFDIR => crate::fs::EntryKind::Dir,
+                c::S_IFLNK => crate::fs::EntryKind::Symlink,
+                c::S_IFCHR => crate::fs::EntryKind::Char,
+                c::S_IFBLK => crate::fs::EntryKind::Block,
+                c::S_IFIFO => crate::fs::EntryKind::Fifo,
+                c::S_IFSOCK => crate::fs::EntryKind::Socket,
+                _ => crate::fs::EntryKind::Regular,
+            };
+            // Device nodes store their dev_t in the inode's first block
+            // pointers, exactly as __get_inode_rdev() reads it: the
+            // first address holds old_encode_dev() when the numbers fit
+            // 8+8 bits, otherwise it is zero and the second holds
+            // new_encode_dev(). The two encodings agree whenever the old
+            // one is usable, so either slot yields the same packed value
+            // we report.
+            let rdev = match kind {
+                crate::fs::EntryKind::Char | crate::fs::EntryKind::Block => {
+                    match inode.data_addr(0) {
+                        0 => inode.data_addr(1),
+                        old => old,
+                    }
+                }
+                _ => 0,
+            };
+            // An encrypted symlink's i_size counts the ciphertext; a
+            // mounted volume reports the target's length once unlocked.
+            let mut size = inode.size;
+            if kind == crate::fs::EntryKind::Symlink
+                && let Ok(crypt @ Crypt::Unlocked(_)) = self.crypt_on(dev, ino, &inode, &block)
+                && let Ok(target) = self.symlink_target_on(dev, &inode, &block, &crypt)
+            {
+                size = target.len() as u64;
+            }
+            Ok(crate::fs::FileAttrs {
+                kind,
+                mode: inode.mode & 0o7777,
+                uid: inode.uid,
+                gid: inode.gid,
+                size,
+                // i_blocks counts the inode's own block too; inline
+                // file data and inline dentries are reported as the
+                // sectors their bytes would take (`f2fs_getattr`).
+                blocks: inode.blocks.saturating_sub(1).saturating_mul(8)
+                    + if (kind == crate::fs::EntryKind::Regular && inode.is_inline_data())
+                        || inode.is_inline_dentry()
+                    {
+                        inode.size.div_ceil(512)
+                    } else {
+                        0
+                    },
+                nlink: inode.links,
+                atime: inode.atime,
+                mtime: inode.mtime,
+                ctime: inode.ctime,
+                rdev,
+                inode: ino,
+            })
+        })
     }
 }
 
@@ -585,51 +1167,36 @@ impl crate::fs::Filesystem for F2fs {
         dev: &mut dyn BlockDevice,
         path: &std::path::Path,
     ) -> Result<crate::fs::FileAttrs> {
-        use crate::fs::f2fs::constants as c;
         let s = path
             .to_str()
             .ok_or_else(|| crate::Error::InvalidArgument("f2fs: non-UTF-8 path".into()))?;
-        let ino = self.resolve_path(dev, s)?;
-        let (_blk, inode) = self.read_inode(dev, ino)?;
-        let kind = match inode.mode & c::S_IFMT {
-            c::S_IFREG => crate::fs::EntryKind::Regular,
-            c::S_IFDIR => crate::fs::EntryKind::Dir,
-            c::S_IFLNK => crate::fs::EntryKind::Symlink,
-            c::S_IFCHR => crate::fs::EntryKind::Char,
-            c::S_IFBLK => crate::fs::EntryKind::Block,
-            c::S_IFIFO => crate::fs::EntryKind::Fifo,
-            c::S_IFSOCK => crate::fs::EntryKind::Socket,
-            _ => crate::fs::EntryKind::Regular,
-        };
-        // Device nodes store their dev_t in the inode's first block
-        // pointers, exactly as __get_inode_rdev() reads it: i_addr[0]
-        // holds old_encode_dev() when the numbers fit 8+8 bits,
-        // otherwise it is zero and i_addr[1] holds new_encode_dev().
-        // The two encodings agree whenever the old one is usable, so
-        // either slot yields the same packed value we report.
-        let rdev = match kind {
-            crate::fs::EntryKind::Char | crate::fs::EntryKind::Block => {
-                match inode.i_addr.first().copied().unwrap_or(0) {
-                    0 => inode.i_addr.get(1).copied().unwrap_or(0),
-                    old => old,
-                }
-            }
-            _ => 0,
-        };
-        Ok(crate::fs::FileAttrs {
-            kind,
-            mode: inode.mode & 0o7777,
-            uid: inode.uid,
-            gid: inode.gid,
-            size: inode.size,
-            blocks: inode.size.div_ceil(512),
-            nlink: inode.links,
-            atime: inode.atime,
-            mtime: inode.mtime,
-            ctime: inode.ctime,
-            rdev,
-            inode: ino,
-        })
+        self.attrs(dev, s)
+    }
+
+    fn read_symlink(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &std::path::Path,
+    ) -> Result<std::path::PathBuf> {
+        let s = path
+            .to_str()
+            .ok_or_else(|| crate::Error::InvalidArgument("f2fs: non-UTF-8 path".into()))?;
+        Self::read_symlink(self, dev, s).map(std::path::PathBuf::from)
+    }
+
+    fn list_xattrs(
+        &mut self,
+        dev: &mut dyn BlockDevice,
+        path: &std::path::Path,
+    ) -> Result<Vec<crate::fs::XattrPair>> {
+        let s = path
+            .to_str()
+            .ok_or_else(|| crate::Error::InvalidArgument("f2fs: non-UTF-8 path".into()))?;
+        self.xattrs(dev, s)
+    }
+
+    fn statfs(&mut self, _dev: &mut dyn BlockDevice) -> Result<crate::fs::StatFs> {
+        Ok(self.stats())
     }
 
     fn open_file_ro<'a>(
@@ -813,6 +1380,7 @@ mod tests {
             inline_flags: 0,
             i_addr: [0; super::constants::ADDRS_PER_INODE],
             i_nid: [0; super::constants::NIDS_PER_INODE],
+            ..F2fsInode::default()
         };
         let want_inline_root = child_entries_for_dir.iter().all(|e| e.name.len() <= 8)
             && child_entries_for_dir.len() <= 4;
@@ -937,6 +1505,7 @@ mod tests {
                 inline_flags: 0,
                 i_addr: [0; super::constants::ADDRS_PER_INODE],
                 i_nid: [0; super::constants::NIDS_PER_INODE],
+                ..F2fsInode::default()
             };
             if size as usize <= 3000 && !payload.is_empty() {
                 ino.inline_flags |= F2FS_INLINE_DATA;
@@ -983,6 +1552,7 @@ mod tests {
             inline_flags: F2FS_INLINE_DATA,
             i_addr: [0; super::constants::ADDRS_PER_INODE],
             i_nid: [0; super::constants::NIDS_PER_INODE],
+            ..F2fsInode::default()
         };
         // Write the literal bytes into the inline payload region of i_addr.
         // F2FS lays out inline data starting at `i_addr[DEF_INLINE_RESERVED_SIZE]`
@@ -1029,6 +1599,7 @@ mod tests {
             inline_flags: 0,
             i_addr: [0; super::constants::ADDRS_PER_INODE],
             i_nid: [0; super::constants::NIDS_PER_INODE],
+            ..F2fsInode::default()
         };
         let entries = vec![("big.bin".to_string(), ino, Some(payload.clone()))];
         let mut dev = build_image(&layout, &entries);
@@ -1175,6 +1746,7 @@ mod tests {
             inline_flags: 0,
             i_addr: [0; ADDRS_PER_INODE],
             i_nid: [0; super::constants::NIDS_PER_INODE],
+            ..F2fsInode::default()
         };
         let entries = vec![
             ("a".to_string(), ino.clone(), None),
@@ -1304,6 +1876,7 @@ mod tests {
             inline_flags: 0,
             i_addr: [0; ADDRS_PER_INODE],
             i_nid: [0; super::constants::NIDS_PER_INODE],
+            ..F2fsInode::default()
         };
         file_inode.i_addr[..ADDRS_PER_INODE].copy_from_slice(&data_blocks[..ADDRS_PER_INODE]);
         file_inode.i_nid[super::constants::NID_DIRECT_1] = 200;
@@ -1327,6 +1900,7 @@ mod tests {
             inline_flags: F2FS_INLINE_DENTRY,
             i_addr: [0; ADDRS_PER_INODE],
             i_nid: [0; super::constants::NIDS_PER_INODE],
+            ..F2fsInode::default()
         };
         let root_inode_blk = alloc();
         let root_entries = vec![RawDentry {

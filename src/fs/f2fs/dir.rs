@@ -76,9 +76,10 @@ pub fn decode_dentry_block(buf: &[u8]) -> crate::Result<Vec<RawDentry>> {
 
 /// Decode dentries from an inline-dentry region inside an inode block.
 ///
-/// We pick the largest geometry that fits the 3712-byte literal area at
-/// `I_ADDR_OFFSET`: 182 slots → 23 B bitmap + 1 reserved + 182 × 11 + 182 × 8
-/// = 3489 B (well inside the budget).
+/// The slot count follows from the size of the inode's inline area
+/// (`NR_INLINE_DENTRY(inode)`): 182 slots in the classic layout (3488
+/// bytes: 23 B bitmap + 7 reserved + 182 × 11 + 182 × 8), fewer when
+/// extra attributes or a larger inline xattr area shrink it.
 pub fn decode_inline_dentries(
     inode: &F2fsInode,
     inode_block: &[u8],
@@ -87,20 +88,13 @@ pub fn decode_inline_dentries(
         return Ok(Vec::new());
     }
     let payload = inode.inline_payload(inode_block);
-    let nr = INLINE_DENTRY_NR;
-    let bitmap_bytes = nr.div_ceil(8);
-    // fsck.f2fs's INLINE_RESERVED_SIZE = MAX_INLINE_DATA - (nr*19 + bitmap_size)
-    // = 3488 - (182*19 + 23) = 7 bytes.
-    let reserved = 7usize;
-    let dentries_off = bitmap_bytes + reserved;
-    let names_off = dentries_off + nr * SIZE_OF_DIR_ENTRY;
-    decode_dentry_region(payload, nr, 0, dentries_off, names_off)
+    let l = inode.inline_dentry_layout();
+    decode_dentry_region(payload, l.nr, 0, l.dentries_off, l.names_off)
 }
 
-/// Inline dentry slot count. Chosen so the block fits inside
-/// `i_addr` + `i_nid` (3712 B): 182 × (11 + 8) = 3458 + bitmap (23) +
-/// reserved (1) = 3482 B used. Standard F2FS picks the same value
-/// derivation: maximize subject to `bitmap + reserved + nr*(de+slot) ≤ space`.
+/// Inline dentry slot count of the classic inode layout (no extra
+/// attributes, 50 inline xattr slots), which is what the writer emits:
+/// 182 × (11 + 8) = 3458 + bitmap (23) + reserved (7) = 3488 B.
 pub const INLINE_DENTRY_NR: usize = 182;
 
 /// Shared decoder: walk a (`bitmap | dentries | names`) region and emit

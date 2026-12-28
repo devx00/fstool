@@ -240,7 +240,7 @@ xfs = ["std"]
 # NTFS.
 ntfs = ["std"]
 # F2FS.
-f2fs = ["std"]
+f2fs = ["std", "fscrypt"]
 # APFS. `intl` supplies the NFD normalisation + case folding the drec
 # hash needs (see the dependency note below).
 apfs = ["std", "dep:intl"]

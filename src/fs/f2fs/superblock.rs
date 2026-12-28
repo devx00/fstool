@@ -23,9 +23,31 @@ pub const SB_OFFSET_PRIMARY: u64 = 1024;
 /// (0x480..0x680).
 pub const CP_PAYLOAD_OFFSET: usize = 0x680;
 
-/// Bytes of the superblock we read and decode. Enough to reach
-/// [`CP_PAYLOAD_OFFSET`]; the struct itself runs to 0xC00.
-pub const SB_DECODE_LEN: usize = CP_PAYLOAD_OFFSET + 4;
+/// Bytes of the superblock we read and decode: the whole
+/// `struct f2fs_super_block` (0xC00), so the feature word, the UUID, the
+/// device table and the encoding are in reach.
+pub const SB_DECODE_LEN: usize = 0xC00;
+
+/// Byte offsets of the fields past `cp_payload`: `version[256]` and
+/// `init_version[256]` follow it, then
+/// `feature` (u32), `encryption_level` (u8), `encrypt_pw_salt[16]`,
+/// `devs[8]` (`path[64]` + `total_segments`), `qf_ino[3]`,
+/// `hot_ext_count` (u8), `s_encoding` and `s_encoding_flags` (u16 each).
+const FEATURE_OFFSET: usize = 0x884;
+const DEVS_OFFSET: usize = 0x899;
+const DEV_ENTRY_SIZE: usize = 68;
+/// `MAX_DEVICES`.
+pub const MAX_DEVICES: usize = 8;
+const ENCODING_OFFSET: usize = 0xAC6;
+
+/// One row of the superblock device table of a multi-device volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SbDevice {
+    /// Path the device had when the volume was made (informational).
+    pub path: String,
+    /// Segments the device contributes.
+    pub total_segments: u32,
+}
 /// Byte offset of the backup superblock copy.
 pub const SB_OFFSET_BACKUP: u64 = 1024 + 0x1000;
 
@@ -79,6 +101,19 @@ pub struct Superblock {
     pub cp_payload: u32,
     /// 16-bit UTF-16LE volume label, NUL-terminated.
     pub volume_name: String,
+    /// Feature bits (`F2FS_FEATURE_*`); 0 when only the first 0x400
+    /// bytes were decoded.
+    pub feature: u32,
+    /// Volume UUID.
+    pub uuid: [u8; 16],
+    /// Device table of a multi-device volume, in address order, the
+    /// device holding the superblock first. Empty for the usual
+    /// single-device volume.
+    pub devices: Vec<SbDevice>,
+    /// Filename encoding of casefolded directories (`s_encoding`; 1 is
+    /// UTF-8 12.1) and its flags.
+    pub encoding: u16,
+    pub encoding_flags: u16,
 }
 
 impl Superblock {
@@ -165,6 +200,36 @@ impl Superblock {
             0
         };
 
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&buf[0x6C..0x7C]);
+        let feature = if buf.len() >= FEATURE_OFFSET + 4 {
+            r32(FEATURE_OFFSET)
+        } else {
+            0
+        };
+        // The table is in use when its first row has a path; rows run
+        // until the first empty one.
+        let mut devices = Vec::new();
+        for i in 0..MAX_DEVICES {
+            let o = DEVS_OFFSET + i * DEV_ENTRY_SIZE;
+            let Some(row) = buf.get(o..o + DEV_ENTRY_SIZE) else {
+                break;
+            };
+            if row[0] == 0 {
+                break;
+            }
+            let end = row[..64].iter().position(|&b| b == 0).unwrap_or(64);
+            devices.push(SbDevice {
+                path: String::from_utf8_lossy(&row[..end]).into_owned(),
+                total_segments: u32::from_le_bytes([row[64], row[65], row[66], row[67]]),
+            });
+        }
+        let (encoding, encoding_flags) = if buf.len() >= ENCODING_OFFSET + 4 {
+            (r16(ENCODING_OFFSET), r16(ENCODING_OFFSET + 2))
+        } else {
+            (0, 0)
+        };
+
         Some(Self {
             magic,
             major_ver,
@@ -192,6 +257,11 @@ impl Superblock {
             meta_ino,
             cp_payload,
             volume_name,
+            feature,
+            uuid,
+            devices,
+            encoding,
+            encoding_flags,
         })
     }
 
@@ -252,6 +322,12 @@ pub fn load(dev: &mut dyn BlockDevice) -> Result<Superblock> {
 /// directory-walk loop bounds (see `mod.rs::list_inode`); an inflated value
 /// would let a tiny image drive a ~1e9-iteration loop.
 fn validate_geometry(sb: Superblock, total_size: u64) -> Result<Superblock> {
+    // A multi-device volume's `block_count` spans all its devices; it is
+    // checked against their combined size once they are known
+    // (`F2fs::open_with`).
+    if !sb.devices.is_empty() {
+        return Ok(sb);
+    }
     let max_blocks = total_size / sb.block_size() as u64;
     if sb.block_count > max_blocks {
         return Err(crate::Error::InvalidImage(format!(

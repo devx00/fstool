@@ -183,6 +183,11 @@ mod tests {
             meta_ino: 2,
             cp_payload: 0,
             volume_name: String::new(),
+            feature: 0,
+            uuid: [0; 16],
+            devices: Vec::new(),
+            encoding: 0,
+            encoding_flags: 0,
         }
     }
 
