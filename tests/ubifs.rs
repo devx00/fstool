@@ -21,11 +21,12 @@
 //! - `ubifs_auth_{sha256,sha512}.img`: `--hash-algo H --auth-key key.pem
 //!   --auth-cert cert.pem` (offline-signed).
 //!
-//! Hand-built on top of those, because only a mounted kernel driver
-//! writes them: an unreplayed journal (log references, buds with
-//! creations, deletions, truncation, colliding names, a torn node),
-//! orphans, a newer master node, and HMAC-authenticated superblock,
-//! master node and journal.
+//! `ubifs_kernel_unclean.img.zst` is captured from a mounted UBIFS volume
+//! written by Debian 12's Linux 6.1.195 kernel in QEMU TCG, using mtdram
+//! and UBI; the guest writes journal changes and keeps an unlinked file open
+//! while copying raw MTD before unmount. Additional edge cases that are hard
+//! to arrange deterministically (torn nodes, alternate tree layouts, and
+//! authenticated journal records) are constructed with valid node checksums.
 
 #![cfg(all(feature = "ubifs", feature = "zstd", feature = "lzo", feature = "gzip"))]
 
@@ -1618,4 +1619,24 @@ fn detected_through_inspect() {
         assert_eq!(any.kind_string(), "ubifs");
         assert!(!any.list(&mut dev, "/").unwrap().is_empty());
     }
+}
+#[test]
+fn kernel_written_unclean_journal_and_orphan() {
+    let raw = image(include_bytes!("ubifs_kernel_unclean.img.zst"));
+    let ubi = Ubi::open(Box::new(MemoryBackend::from_bytes(raw))).unwrap();
+    let mut volume = ubi.volume_by_name("fixture").unwrap();
+    let mut fs = Ubifs::open(&mut volume).unwrap();
+    let info = fs.info();
+    assert!(info.unclean);
+    assert!(info.journal_buds > 0);
+    assert!(!fs.orphans().is_empty());
+    let mut root = names(&fs, &mut volume, "/");
+    root.sort();
+    assert_eq!(root, ["after", "base.txt", "seed.txt"]);
+    assert_eq!(read(&fs, &mut volume, "/base.txt"), b"stable base file\n");
+    assert_eq!(
+        read(&fs, &mut volume, "/after/journal.txt"),
+        b"unclean journal bytes\n"
+    );
+    assert!(stat(&mut fs, &mut volume, "/open-unlinked.txt").is_err());
 }
