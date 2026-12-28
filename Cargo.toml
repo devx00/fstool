@@ -342,7 +342,7 @@ sparse-image = ["std"]
 # Legacy and third-party virtual disks, read-only.
 vhd = ["std"]
 vdi = ["std"]
-parallels = ["std"]
+parallels = ["std", "xml"]
 # UBI volume layer over raw NAND/NOR dumps.
 ubi = ["std"]
 # Android dynamic-partition `super` images and block-based OTA payloads.
