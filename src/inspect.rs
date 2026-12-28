@@ -184,6 +184,9 @@ pub enum FsKind {
     /// Minix v1–v3, read-only.
     #[cfg(feature = "minix")]
     Minix,
+    /// SPIFFS flash image, read-only.
+    #[cfg(feature = "spiffs")]
+    Spiffs,
 }
 
 /// The error for a format whose on-disk signature was recognised (or whose
@@ -253,6 +256,9 @@ static READERS: &[ReaderSpec] = &[
     // Two-byte magic at the ext superblock's offset: probed after ext.
     #[cfg(feature = "minix")]
     reader!(Minix, "minix", false, minix::Minix),
+    // No magic at a fixed offset: recognised by table consistency.
+    #[cfg(feature = "spiffs")]
+    reader!(Spiffs, "spiffs", false, spiffs::Spiffs),
 ];
 
 fn probe_readers(dev: &mut dyn BlockDevice, early: bool) -> Result<Option<FsKind>> {
