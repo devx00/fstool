@@ -5,7 +5,16 @@
 //! encrypted images. Images with internal snapshots support read-only
 //! access to the active disk and individual saved disks. See
 //! [`Qcow2Backend::internal_snapshots`] and [`Qcow2Backend::open_internal_snapshot`].
-//! External data files and extended L2 entries are unsupported.
+//!
+//! Writing covers the plain v2/v3 layout with 16-bit refcounts. Reading
+//! covers the whole format — QCOW version 1, extended L2 entries,
+//! external data files, every refcount width, dirty images — through
+//! [`Qcow2Reader`], which also opens an image from any [`BlockDevice`]
+//! and controls how header-named files are resolved (see
+//! [`reader`]). [`Qcow2Backend::open_read_only`] hands such images to it
+//! transparently, resolving backing and data files the way qemu does:
+//! **any path the header names is opened**. Use [`Qcow2Reader`] with an
+//! [`ExternalPolicy`] for images from an untrusted source.
 //!
 //! ## Layout
 //!
@@ -68,6 +77,7 @@ mod digest;
 pub mod header;
 mod internal;
 pub mod l1l2;
+pub mod reader;
 pub mod reclaim;
 pub mod refcount;
 mod resize;
@@ -75,6 +85,10 @@ mod snapshot;
 
 pub use digest::ParentDigest;
 pub use internal::InternalSnapshot;
+pub use reader::{
+    BitmapInfo, ExternalPolicy, ExternalRef, ExternalRole, Qcow2Options, Qcow2Reader, open,
+    open_with, probe,
+};
 pub use reclaim::{ReclaimOpts, ReclaimReport, ReclaimStats, reclaim};
 pub use snapshot::{ChangeSet, LayerInfo};
 
@@ -140,6 +154,10 @@ pub struct Qcow2Backend {
     /// Host reads of plain cluster data, for tests that bound them.
     #[cfg(test)]
     data_reads: usize,
+    /// Set for a read-only image whose layout only [`Qcow2Reader`]
+    /// understands; every read is forwarded to it and the mapping fields
+    /// above stay empty.
+    reader: Option<Box<Qcow2Reader>>,
 }
 
 impl std::fmt::Debug for Qcow2Backend {
@@ -199,6 +217,14 @@ impl Qcow2Backend {
         let mut file = LockedFile::open(path, read_only)?;
         let (header, head) = Self::read_header(&mut file)?;
         let cluster_size = header.cluster_size();
+        if let Some(why) = header.writer_unsupported() {
+            if !read_only {
+                return Err(crate::Error::Unsupported(format!(
+                    "qcow2: {why} — open the image read-only"
+                )));
+            }
+            return Self::open_delegated(path, file, header, password, output);
+        }
 
         // Internal snapshots share clusters with the active layer; every
         // shared cluster has refcount > 1 and must be copied before it is
@@ -227,13 +253,7 @@ impl Qcow2Backend {
         };
 
         let crypt = Self::key_cipher(&mut file, &header, password)?;
-        if crypt.is_some() && header.compression_type != 0 {
-            return Err(crate::Error::Unsupported(
-                "qcow2: compression and encryption together are not supported \
-                 (qemu refuses to produce that combination either)"
-                    .into(),
-            ));
-        }
+        let _ = &crypt;
 
         let l1l2 = L1L2::load(&mut file, &header)?;
         let refcount = Refcount::load(&mut file, &header)?;
@@ -255,7 +275,90 @@ impl Qcow2Backend {
             crypt,
             #[cfg(test)]
             data_reads: 0,
+            reader: None,
         })
+    }
+
+    /// Wrap a [`Qcow2Reader`] for an image the write paths cannot handle.
+    fn open_delegated(
+        path: &Path,
+        file: LockedFile,
+        header: Header,
+        password: Option<&str>,
+        output: Option<&Path>,
+    ) -> Result<Self> {
+        let mut opts = Qcow2Options::new();
+        if let Some(password) = password {
+            opts = opts.password(password);
+        }
+        // While an overlay is being created, no file in the chain may be
+        // the output about to be truncated.
+        if let Some(out) = output {
+            opts = opts.path_guard(move |p: &Path| {
+                if super::imageops::same_file(out, p) {
+                    return Err(crate::Error::InvalidArgument(format!(
+                        "qcow2: output aliases backing file {}",
+                        p.display()
+                    )));
+                }
+                Ok(())
+            });
+        }
+        let reader = Qcow2Reader::open_with(path, opts)?;
+        let cluster_size = header.cluster_size();
+        let file_len = file.metadata()?.len();
+        Ok(Self {
+            l1l2: L1L2 {
+                cluster_size,
+                cluster_bits: header.cluster_bits,
+                l2_entries: header.l2_entries_per_cluster() as usize,
+                l1: Vec::new(),
+                l1_table_offset: header.l1_table_offset,
+                l1_dirty: false,
+                l2_cache: std::collections::HashMap::new(),
+                l2_cache_cap: 32,
+                zero_flag: false,
+            },
+            refcount: Refcount {
+                cluster_size,
+                table_offset: header.refcount_table_offset,
+                table_clusters: 0,
+                table: Vec::new(),
+                block_cache: std::collections::HashMap::new(),
+                block_cache_cap: 32,
+                next_free_hint: 0,
+                table_dirty: false,
+            },
+            file,
+            cluster_size,
+            file_len,
+            cursor: 0,
+            decomp_cache: None,
+            read_only: true,
+            backing: None,
+            backing_file: reader.backing_file().map(str::to_owned),
+            backing_format: reader.backing_format().map(str::to_owned),
+            #[cfg(feature = "qcow2-crypto")]
+            crypt: None,
+            #[cfg(test)]
+            data_reads: 0,
+            reader: Some(Box::new(reader)),
+            header,
+        })
+    }
+
+    /// Refuse a metadata walk on an image opened through [`Qcow2Reader`]:
+    /// the native mapping tables are empty there.
+    pub(super) fn require_native(&self) -> Result<()> {
+        match &self.reader {
+            Some(_) => Err(crate::Error::Unsupported(format!(
+                "qcow2: this operation needs the plain v2/v3 layout ({})",
+                self.header
+                    .writer_unsupported()
+                    .unwrap_or_else(|| "read through Qcow2Reader".into())
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Set up the cipher for an encrypted image, or confirm there is
@@ -434,21 +537,20 @@ impl Qcow2Backend {
         } else if format == Some("raw") {
             Ok(Box::new(super::FileBackend::open_read_only(&path)?))
         } else {
+            // Undeclared, or declared as another container (`qcow`,
+            // `vmdk`, `vhdx`, `vdi`, …): detect it from its content.
             super::open_image_read_only(&path)
         }
     }
 
-    /// A declared raw base may itself start with qcow2 magic. Use the
-    /// same rule for opening the chain and for listing its dependencies.
+    /// Whether a backing file continues the qcow2 chain. A declared raw
+    /// base may itself start with qcow2 magic, and one declared as some
+    /// other format ends the chain. Use the same rule for opening the
+    /// chain and for listing its dependencies.
     pub(crate) fn backing_is_qcow2(path: &Path, format: Option<&str>) -> Result<bool> {
         match format {
             Some("qcow2") => Ok(true),
-            Some("raw") => Ok(false),
-            Some(other) => Err(crate::Error::Unsupported(format!(
-                "qcow2: backing file `{name}` declares format `{other}`, \
-                 which fstool does not open as a backing image",
-                name = path.display()
-            ))),
+            Some(_) => Ok(false),
             None => Self::probe(path),
         }
     }
@@ -765,6 +867,7 @@ impl Qcow2Backend {
             header_length: header::V3_HEADER_LEN as u32,
             compression_type: 0,
             extensions,
+            v1_l2_bits: 0,
         };
 
         // Create the image file at exactly `file_len` bytes,
@@ -852,6 +955,7 @@ impl Qcow2Backend {
             crypt,
             #[cfg(test)]
             data_reads: 0,
+            reader: None,
         })
     }
 
@@ -1215,18 +1319,11 @@ impl Qcow2Backend {
         if self.decomp_cache.as_ref().map(|(k, _)| *k) == Some(cluster_start) {
             return Ok(());
         }
-        // qemu refuses to combine the two, so no real image has both; an
-        // image claiming it would need a decrypt-then-inflate order we
-        // have no way to confirm, and guessing would hand back garbage.
-        #[cfg(feature = "qcow2-crypto")]
-        if self.crypt.is_some() {
-            return Err(crate::Error::Unsupported(
-                "qcow2: this image has a compressed cluster and is encrypted; \
-                 the two are not supported together"
-                    .into(),
-            ));
-        }
-        let mut comp = vec![0u8; byte_len as usize];
+        // Compressed clusters are stored in the clear even in an encrypted
+        // image. The descriptor's sector count rounds up, so the last
+        // cluster's may reach past the end of the file.
+        let avail = byte_len.min(self.file_len.saturating_sub(host_offset));
+        let mut comp = vec![0u8; avail as usize];
         self.file.seek(SeekFrom::Start(host_offset))?;
         self.file.read_exact(&mut comp)?;
         let cs = self.cluster_size as usize;
@@ -1325,6 +1422,9 @@ impl Qcow2Backend {
     /// the L1/L2 mapping cluster-by-cluster; unallocated clusters read
     /// through to the backing file, or return zeros when there is none.
     fn read_virtual(&mut self, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
+        if let Some(reader) = self.reader.as_mut() {
+            return reader.read_at(offset, buf);
+        }
         if buf.is_empty() {
             return Ok(());
         }
@@ -1701,6 +1801,7 @@ mod tests {
             header_length: header::V3_HEADER_LEN as u32,
             compression_type: 0,
             extensions: Vec::new(),
+            v1_l2_bits: 0,
         };
         let mut f = std::fs::File::create(path).unwrap();
         // Cluster 0: header padded to a cluster.

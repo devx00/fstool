@@ -1,4 +1,6 @@
-//! qcow2 header — v2 and v3.
+//! qcow2 header — v2 and v3, plus the 48-byte QCOW version 1 header
+//! (same magic; see [`Header::decode`]), which is normalised into the
+//! same struct.
 //!
 //! The header is the first cluster of a qcow2 file. All multi-byte fields
 //! are **big-endian** (unlike everything else in fstool).
@@ -20,10 +22,10 @@
 //!    60   4  nb_snapshots                internal snapshots (read-only if nonzero)
 //!    64   8  snapshots_offset            0
 //!    --- v3-only below ---
-//!    72   8  incompatible_features       must be 0 for us
+//!    72   8  incompatible_features       dirty / corrupt / data file / compression / extended L2
 //!    80   8  compatible_features         informational
-//!    88   8  autoclear_features          we leave as-is
-//!    96   4  refcount_order              we only support 4 (16-bit refcounts)
+//!    88   8  autoclear_features          bitmaps / raw data file
+//!    96   4  refcount_order              0..=6: refcounts of 1 to 64 bits (writing needs 4)
 //!   100   4  header_length               ≥ 104 for v3
 //! ```
 //!
@@ -31,12 +33,14 @@
 //!
 //! Everything between `header_length` and the end of the first cluster is
 //! a chain of optional extensions, each `u32` type + `u32` length + data
-//! padded to a multiple of 8. A type-0 record ends the chain. The two that
-//! matter here are `0xE2792ACA` (the backing file's *format* name, so a
-//! raw backing file is not mistaken for a qcow2) and `0x0537BE77` (where
-//! the embedded LUKS header lives, for `crypt_method = 2`). Unknown
-//! extensions are carried through untouched — the spec requires readers to
-//! ignore what they do not recognise.
+//! padded to a multiple of 8. A type-0 record ends the chain. The ones
+//! interpreted here are `0xE2792ACA` (the backing file's *format* name,
+//! so a raw backing file is not mistaken for a qcow2), `0x0537BE77`
+//! (where the embedded LUKS header lives, for `crypt_method = 2`),
+//! `0x44415441` (the external data file's name), `0x6803F857` (the
+//! feature name table) and `0x23852875` (the bitmap directory). Unknown
+//! extensions are carried through untouched — the spec requires readers
+//! to ignore what they do not recognise.
 
 use std::io::Read;
 
@@ -47,6 +51,10 @@ pub const VERSION_V2: u32 = 2;
 pub const VERSION_V3: u32 = 3;
 pub const V2_HEADER_LEN: usize = 72;
 pub const V3_HEADER_LEN: usize = 104;
+/// The original QCOW format (`-f qcow`): same magic, version 1, a 48-byte
+/// header and no refcounts. Read-only here.
+pub const VERSION_V1: u32 = 1;
+pub const V1_HEADER_LEN: usize = 48;
 
 const CLUSTER_BITS: std::ops::RangeInclusive<u32> = 9..=21;
 
@@ -156,14 +164,47 @@ pub mod crypt {
     pub const LUKS: u32 = 2;
 }
 
-/// v3 incompatible-feature bits that we DON'T implement. If any are set
-/// in an opened image, we error with `Unsupported`.
+/// v3 incompatible-feature bits. All five the specification defines are
+/// understood by the reader; the writer refuses every one but
+/// `COMPRESSION_TYPE` (see [`Header::writer_unsupported`]).
 pub mod incompat {
     pub const DIRTY: u64 = 1 << 0;
     pub const CORRUPT: u64 = 1 << 1;
     pub const EXTERNAL_DATA_FILE: u64 = 1 << 2;
     pub const COMPRESSION_TYPE: u64 = 1 << 3;
     pub const EXTENDED_L2: u64 = 1 << 4;
+}
+
+/// v3 compatible-feature bits.
+pub mod compat {
+    /// Refcounts may be stale; paired with [`incompat::DIRTY`](super::incompat::DIRTY).
+    pub const LAZY_REFCOUNTS: u64 = 1 << 0;
+}
+
+/// v3 autoclear-feature bits.
+pub mod autoclear {
+    /// The bitmaps extension is consistent with the image contents.
+    pub const BITMAPS: u64 = 1 << 0;
+    /// The external data file is a consistent standalone raw image.
+    pub const DATA_FILE_RAW: u64 = 1 << 1;
+}
+
+/// One row of the feature-name-table extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureName {
+    /// 0 = incompatible, 1 = compatible, 2 = autoclear.
+    pub kind: u8,
+    /// Bit number within that feature word.
+    pub bit: u8,
+    pub name: String,
+}
+
+/// The fixed part of the bitmaps extension: where the bitmap directory is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitmapsExtension {
+    pub nb_bitmaps: u32,
+    pub directory_size: u64,
+    pub directory_offset: u64,
 }
 
 /// Decoded qcow2 header. Always normalised to v3-shaped fields — for
@@ -195,6 +236,9 @@ pub struct Header {
     /// Header extensions, in the order they appeared. Kept verbatim so a
     /// rewrite preserves the ones we do not interpret.
     pub extensions: Vec<Extension>,
+    /// QCOW version 1 only: log2 of the entries in one L2 table (which is
+    /// not tied to the cluster size there). Zero for versions 2 and 3.
+    pub v1_l2_bits: u32,
 }
 
 impl Header {
@@ -204,25 +248,212 @@ impl Header {
     }
 
     /// How many L1 entries it takes to map `size` bytes: one per L2 table,
-    /// each of which covers `(cluster_size / 8) * cluster_size` bytes.
+    /// each of which covers `l2_entries × cluster_size` bytes.
     pub fn l1_entries_needed(&self) -> u64 {
-        let cs = self.cluster_size();
-        let l2_coverage = (cs / 8) * cs;
+        let l2_coverage = self.l2_entries_per_cluster() * self.cluster_size();
         self.size.div_ceil(l2_coverage)
     }
 
-    /// Number of L2 entries per L2 cluster (`cluster_size / 8`).
+    /// Bytes per L2 entry: 16 with extended L2 entries, otherwise 8.
+    pub fn l2_entry_size(&self) -> u64 {
+        if self.extended_l2() { 16 } else { 8 }
+    }
+
+    /// Number of entries in one L2 table: `cluster_size / 8`, half that
+    /// with extended L2 entries, and `1 << l2_bits` in a version 1 image.
     pub fn l2_entries_per_cluster(&self) -> u64 {
-        self.cluster_size() / 8
+        if self.version == VERSION_V1 {
+            1u64 << self.v1_l2_bits
+        } else {
+            self.cluster_size() / self.l2_entry_size()
+        }
+    }
+
+    /// Bytes one L2 table occupies on disk.
+    pub fn l2_table_bytes(&self) -> u64 {
+        if self.version == VERSION_V1 {
+            8u64 << self.v1_l2_bits
+        } else {
+            self.cluster_size()
+        }
+    }
+
+    /// L2 entries are 128 bits wide and carry subcluster bitmaps.
+    pub fn extended_l2(&self) -> bool {
+        self.incompatible_features & incompat::EXTENDED_L2 != 0
+    }
+
+    /// Guest data lives in a separate file named by a header extension.
+    pub fn has_external_data_file(&self) -> bool {
+        self.incompatible_features & incompat::EXTERNAL_DATA_FILE != 0
+    }
+
+    /// The external data file is a consistent standalone raw image.
+    pub fn data_file_raw(&self) -> bool {
+        self.has_external_data_file() && self.autoclear_features & autoclear::DATA_FILE_RAW != 0
+    }
+
+    /// The image was not closed cleanly; its refcounts may be stale. The
+    /// guest-visible mapping is still valid, so reading is unaffected.
+    pub fn is_dirty(&self) -> bool {
+        self.incompatible_features & incompat::DIRTY != 0
+    }
+
+    /// A writer found the metadata inconsistent and marked the image.
+    pub fn is_corrupt(&self) -> bool {
+        self.incompatible_features & incompat::CORRUPT != 0
+    }
+
+    /// Width of one refcount entry in bits (1, 2, 4, … 64).
+    pub fn refcount_bits(&self) -> u32 {
+        1u32 << self.refcount_order.min(6)
+    }
+
+    /// The external data file's name as the header spells it.
+    pub fn external_data_file_name(&self) -> Option<&str> {
+        self.extensions
+            .iter()
+            .find(|e| e.kind == ext_type::EXTERNAL_DATA_FILE)
+            .and_then(|e| e.as_str())
+            .map(|s| s.trim_end_matches('\0'))
+            .filter(|s| !s.is_empty())
+    }
+
+    /// The feature name table, when the image carries one. Malformed rows
+    /// (a short tail, a non-UTF-8 name) are skipped.
+    pub fn feature_names(&self) -> Vec<FeatureName> {
+        let Some(ext) = self
+            .extensions
+            .iter()
+            .find(|e| e.kind == ext_type::FEATURE_NAME_TABLE)
+        else {
+            return Vec::new();
+        };
+        ext.data
+            .chunks_exact(48)
+            .filter_map(|row| {
+                let name = row.get(2..)?;
+                let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+                Some(FeatureName {
+                    kind: *row.first()?,
+                    bit: *row.get(1)?,
+                    name: std::str::from_utf8(name.get(..end)?).ok()?.to_owned(),
+                })
+            })
+            .collect()
+    }
+
+    /// The bitmaps extension, when present and well-formed.
+    pub fn bitmaps_extension(&self) -> Option<BitmapsExtension> {
+        let ext = self
+            .extensions
+            .iter()
+            .find(|e| e.kind == ext_type::BITMAPS)?;
+        Some(BitmapsExtension {
+            nb_bitmaps: u32::from_be_bytes(ext.data.get(0..4)?.try_into().ok()?),
+            directory_size: u64::from_be_bytes(ext.data.get(8..16)?.try_into().ok()?),
+            directory_offset: u64::from_be_bytes(ext.data.get(16..24)?.try_into().ok()?),
+        })
+    }
+
+    /// Why the write paths cannot handle this image, if they cannot.
+    /// Reading supports all of these; writing supports only the plain
+    /// v2/v3 layout with 16-bit refcounts.
+    pub fn writer_unsupported(&self) -> Option<String> {
+        if self.version == VERSION_V1 {
+            return Some("QCOW version 1 images are read-only".into());
+        }
+        if self.refcount_order != 4 {
+            return Some(format!(
+                "writing needs refcount_order=4 (16-bit refcounts), the image has {}",
+                self.refcount_order
+            ));
+        }
+        let bad = self.incompatible_features
+            & (incompat::DIRTY
+                | incompat::CORRUPT
+                | incompat::EXTERNAL_DATA_FILE
+                | incompat::EXTENDED_L2);
+        if bad != 0 {
+            return Some(format!(
+                "incompatible features {bad:#x} not supported for writing \
+                 (dirty/corrupt/external-data/extended-L2)"
+            ));
+        }
+        // A writer that does not maintain what an autoclear bit promises
+        // (persistent bitmaps, a raw data file) would have to clear the
+        // bit and so invalidate it; refuse instead.
+        if self.autoclear_features != 0 {
+            return Some(format!(
+                "autoclear features {:#x} (persistent bitmaps) would go stale on a write",
+                self.autoclear_features
+            ));
+        }
+        None
+    }
+
+    /// Decode the 48-byte QCOW version 1 header.
+    fn decode_v1(buf: &[u8]) -> Result<Self> {
+        let cluster_bits = u32::from(buf[32]);
+        let l2_bits = u32::from(buf[33]);
+        // The limits qemu's `block/qcow.c` enforces.
+        if !(9..=16).contains(&cluster_bits) {
+            return Err(crate::Error::InvalidImage(format!(
+                "qcow (v1): cluster_bits {cluster_bits} out of range [9, 16]"
+            )));
+        }
+        if !(6..=13).contains(&l2_bits) {
+            return Err(crate::Error::InvalidImage(format!(
+                "qcow (v1): l2_bits {l2_bits} out of range [6, 13]"
+            )));
+        }
+        let size = u64_be(buf, 24);
+        let crypt_method = u32_be(buf, 36);
+        if crypt_method > crypt::AES {
+            return Err(crate::Error::Unsupported(format!(
+                "qcow (v1): unknown crypt_method {crypt_method}"
+            )));
+        }
+        let l1_entries = size.div_ceil(1u64 << (cluster_bits + l2_bits));
+        let l1_size = u32::try_from(l1_entries)
+            .ok()
+            .filter(|&n| n <= (i32::MAX as u32) / 8)
+            .ok_or_else(|| {
+                crate::Error::InvalidImage(format!(
+                    "qcow (v1): a {size}-byte disk needs {l1_entries} L1 entries, too many"
+                ))
+            })?;
+        Ok(Self {
+            version: VERSION_V1,
+            backing_file_offset: u64_be(buf, 8),
+            backing_file_size: u32_be(buf, 16),
+            cluster_bits,
+            size,
+            crypt_method,
+            l1_size,
+            l1_table_offset: u64_be(buf, 40),
+            refcount_table_offset: 0,
+            refcount_table_clusters: 0,
+            nb_snapshots: 0,
+            snapshots_offset: 0,
+            incompatible_features: 0,
+            compatible_features: 0,
+            autoclear_features: 0,
+            refcount_order: 4,
+            header_length: V1_HEADER_LEN as u32,
+            compression_type: 0,
+            extensions: Vec::new(),
+            v1_l2_bits: l2_bits,
+        })
     }
 
     /// Decode from a byte buffer. The buffer must contain at least the
     /// fixed-length v2 or v3 header — extra trailing bytes (extensions,
     /// padding) are ignored.
     pub fn decode(buf: &[u8]) -> Result<Self> {
-        if buf.len() < V2_HEADER_LEN {
+        if buf.len() < V1_HEADER_LEN {
             return Err(crate::Error::InvalidImage(format!(
-                "qcow2: header buffer is {} bytes, need ≥ {V2_HEADER_LEN}",
+                "qcow2: header buffer is {} bytes, need ≥ {V1_HEADER_LEN}",
                 buf.len()
             )));
         }
@@ -232,9 +463,18 @@ impl Header {
             ));
         }
         let version = u32_be(buf, 4);
+        if version == VERSION_V1 {
+            return Self::decode_v1(buf);
+        }
         if version != VERSION_V2 && version != VERSION_V3 {
             return Err(crate::Error::Unsupported(format!(
-                "qcow2: only versions 2 and 3 are supported (got {version})"
+                "qcow2: only versions 1, 2 and 3 are supported (got {version})"
+            )));
+        }
+        if buf.len() < V2_HEADER_LEN {
+            return Err(crate::Error::InvalidImage(format!(
+                "qcow2: header buffer is {} bytes, need ≥ {V2_HEADER_LEN}",
+                buf.len()
             )));
         }
         let cluster_bits = u32_be(buf, 20);
@@ -263,6 +503,7 @@ impl Header {
             header_length: V2_HEADER_LEN as u32,
             compression_type: 0,
             extensions: Vec::new(),
+            v1_l2_bits: 0,
         };
         if version == VERSION_V3 {
             if buf.len() < V3_HEADER_LEN {
@@ -312,9 +553,9 @@ impl Header {
                 self.crypt_method
             )));
         }
-        if self.refcount_order != 4 {
-            return Err(crate::Error::Unsupported(format!(
-                "qcow2: only refcount_order=4 (16-bit) is supported (got {})",
+        if self.refcount_order > 6 {
+            return Err(crate::Error::InvalidImage(format!(
+                "qcow2: refcount_order {} exceeds 6 (64-bit refcounts)",
                 self.refcount_order
             )));
         }
@@ -353,14 +594,13 @@ impl Header {
                 "qcow2: COMPRESSION_TYPE incompatible bit disagrees with compression_type".into(),
             ));
         }
-        let bad = self.incompatible_features
-            & (incompat::DIRTY
-                | incompat::CORRUPT
-                | incompat::EXTERNAL_DATA_FILE
-                | incompat::EXTENDED_L2);
-        if bad != 0 {
-            return Err(crate::Error::Unsupported(format!(
-                "qcow2: incompatible features {bad:#x} not supported (dirty/corrupt/external-data/extended-L2)"
+        if self.extended_l2() && self.cluster_bits < 14 {
+            // qemu's own limit: a subcluster is 1/32 of a cluster and may
+            // not be smaller than a sector.
+            return Err(crate::Error::InvalidImage(format!(
+                "qcow2: extended L2 entries need clusters of at least 16 KiB \
+                 (cluster_bits {})",
+                self.cluster_bits
             )));
         }
         // Any other incompat bits we don't recognise → also refuse (spec
@@ -449,6 +689,7 @@ mod tests {
             header_length: V3_HEADER_LEN as u32,
             compression_type: 0,
             extensions: Vec::new(),
+            v1_l2_bits: 0,
         }
     }
 

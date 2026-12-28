@@ -330,7 +330,9 @@ containers = ["vmdk", "vhdx", "qcow2", "dmg", "dmg-write", "diskcopy", "dmg-encr
 # Standalone virtual disks.
 vmdk = ["std"]
 vhdx = ["std"]
-# qcow2 (with backing files; encryption via `qcow2-crypto`).
+# qcow2 read/write, plus a read-only reader for the whole format and
+# QCOW v1 (encryption via `qcow2-crypto`; compressed clusters need
+# `gzip` / `zstd`).
 qcow2 = ["std"]
 # Apple UDIF `.dmg` (read-only; zero / raw / zlib / ADC always, the other
 # chunk codecs behind `dmg-bzip2` / `dmg-lzfse`).

@@ -7,7 +7,6 @@ use super::{
 };
 use crate::block::{FileBackend, imageops, is_qcow2_path};
 use crate::{Error, Result};
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -53,6 +52,7 @@ impl Qcow2Backend {
     /// chain. The returned device allows only reads. Use [`Self::open_read_only`]
     /// for the active disk. Requires an unencrypted image.
     pub fn open_internal_snapshot(image: impl AsRef<Path>, selector: &str) -> Result<Self> {
+        let image = image.as_ref();
         let mut disk = Self::open_read_only(image)?;
         let mut found = parse(&mut disk.file, &disk.header)?
             .into_iter()
@@ -64,6 +64,13 @@ impl Qcow2Backend {
             return Err(Error::InvalidArgument(format!(
                 "qcow2: supply a unique, nonempty internal snapshot ID or name ({selector:?})"
             )));
+        }
+        if disk.reader.is_some() {
+            // A layout only the reader understands: let it switch tables.
+            let opts = super::Qcow2Options::new().snapshot(saved.id.as_str());
+            disk.reader = Some(Box::new(super::Qcow2Reader::open_with(image, opts)?));
+            disk.header.size = saved.virtual_size;
+            return Ok(disk);
         }
         disk.header.size = saved.virtual_size;
         disk.header.l1_table_offset = saved.l1_table_offset;
@@ -96,7 +103,11 @@ impl Qcow2Backend {
             while at < size {
                 // Skip entire absent L2 tables beyond the backing image.
                 if at >= disk.backing_size()
-                    && disk.l1l2.l1[(at / span) as usize] & OFFSET_MASK == 0
+                    && disk
+                        .l1l2
+                        .l1
+                        .get((at / span) as usize)
+                        .is_some_and(|e| e & OFFSET_MASK == 0)
                 {
                     at = (at / span + 1) * span;
                     continue;
@@ -117,7 +128,10 @@ fn invalid() -> Error {
     Error::InvalidImage("qcow2: malformed or oversized internal snapshot table".into())
 }
 
-fn parse(file: &mut File, header: &Header) -> Result<Vec<InternalSnapshot>> {
+pub(super) fn parse<R: Read + Seek + ?Sized>(
+    file: &mut R,
+    header: &Header,
+) -> Result<Vec<InternalSnapshot>> {
     // Bound both the number of allocations and their aggregate size. Skip
     // unknown future extra fields rather than allocating based on their size.
     const MAX_SNAPSHOTS: u32 = 65536;
@@ -127,7 +141,7 @@ fn parse(file: &mut File, header: &Header) -> Result<Vec<InternalSnapshot>> {
     }
     let cs = header.cluster_size();
     let first = header.snapshots_offset;
-    let len = file.metadata()?.len();
+    let len = file.seek(SeekFrom::End(0))?;
     if header.nb_snapshots > MAX_SNAPSHOTS
         || first < cs
         || !first.is_multiple_of(cs)

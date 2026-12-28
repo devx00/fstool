@@ -181,6 +181,7 @@ impl Qcow2Backend {
             .into());
         }
         crate::block::reclaim::check_ranges(free, self.total_size())?;
+        self.require_native()?;
         let cs = self.cluster_size;
         let mut stats = ReclaimStats {
             cluster_size: cs,
@@ -272,6 +273,7 @@ impl Qcow2Backend {
     /// Offsets of metadata clusters for a standalone image or external
     /// snapshot. No L1 or refcount tables move during a reclaim.
     pub(super) fn metadata_offsets(&self) -> Result<HashSet<u64>> {
+        self.require_native()?;
         let cs = self.cluster_size;
         let l1 = (self.l1l2.l1.len() as u64 * 8).div_ceil(cs);
         let reftable = u64::from(self.refcount.table_clusters);

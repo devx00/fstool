@@ -450,6 +450,7 @@ pub fn write_compressed_image(
         header_length: if ctype != CTYPE_ZLIB { 112 } else { 104 },
         compression_type: ctype,
         extensions: Vec::new(),
+        v1_l2_bits: 0,
     };
 
     // Write it all.

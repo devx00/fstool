@@ -42,11 +42,12 @@
 //! read back first). [`Qcow2Crypt::sector_size`] is that unit; the
 //! backend's I/O paths do the widening.
 //!
-//! ## Not supported
+//! ## Compression
 //!
-//! Compressed clusters in an encrypted image. qemu refuses to produce
-//! that combination, and an image claiming it is rejected rather than
-//! decoded wrongly.
+//! Compressed clusters are never encrypted, in an encrypted image too:
+//! qemu's read path inflates them without decrypting, and its QCOW
+//! version 1 driver does the same. `qemu-img convert` refuses to combine
+//! `-c` with encryption, but `qemu-io`'s `write -c` produces such images.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -146,6 +147,16 @@ impl Qcow2Crypt {
 
     /// Unlock the LUKS header embedded at `extent` in `file`.
     pub fn open_luks(file: &mut File, extent: CryptoHeaderExtent, password: &str) -> Result<Self> {
+        Self::open_luks_from(file, extent, password)
+    }
+
+    /// [`open_luks`](Self::open_luks) over any seekable reader, such as
+    /// a [`BlockDevice`](crate::block::BlockDevice).
+    pub fn open_luks_from<R: Read + Seek + ?Sized>(
+        file: &mut R,
+        extent: CryptoHeaderExtent,
+        password: &str,
+    ) -> Result<Self> {
         let (spec, key) = unlock_embedded_luks(file, extent, password)?;
         Ok(Self {
             cipher: SectorCipher::new(spec, &key, CRYPT_SECTOR_SIZE)?,
@@ -211,12 +222,12 @@ impl Qcow2Crypt {
 
 /// Read the embedded LUKS header and recover the volume cipher + master
 /// key from `password`.
-fn unlock_embedded_luks(
-    file: &mut File,
+fn unlock_embedded_luks<R: Read + Seek + ?Sized>(
+    file: &mut R,
     extent: CryptoHeaderExtent,
     password: &str,
 ) -> Result<(CipherSpec, Vec<u8>)> {
-    let file_len = file.metadata()?.len();
+    let file_len = file.seek(SeekFrom::End(0))?;
     let end = extent.offset.checked_add(extent.length).ok_or_else(|| {
         crate::Error::InvalidImage("qcow2: crypto header extent overflows u64".into())
     })?;
@@ -495,6 +506,7 @@ mod tests {
             header_length: super::super::header::V3_HEADER_LEN as u32,
             compression_type: 0,
             extensions: Vec::new(),
+            v1_l2_bits: 0,
         };
         let mut b = [0u8; 512];
         b[..super::super::header::V3_HEADER_LEN].copy_from_slice(&h.encode_v3());
