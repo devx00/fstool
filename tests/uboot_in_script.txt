@@ -1,0 +1,3 @@
+echo fstool fixture
+setenv bootargs console=ttyS0,115200
+bootm ${loadaddr}

@@ -179,6 +179,9 @@ filesystems = [
     "qnx4",
     "qnx6",
     "yaffs",
+    "uboot",
+    "trx",
+    "nilfs2",
     "affs",
     "apfs",
     "archive",
@@ -326,7 +329,9 @@ ubifs = ["std"]
 jffs2 = ["std"]
 romfs = ["std"]
 wim = ["std", "dep:purecrypto", "dep:compcol", "compcol/xpress_huffman"]
-uboot = ["std"]
+uboot = ["std", "dep:purecrypto"]
+# RSA / ECDSA verification of FIT signature nodes.
+uboot-sig = ["uboot", "purecrypto/rsa", "purecrypto/ec", "purecrypto/der"]
 trx = ["std"]
 android-boot = ["std"]
 android-payload = ["std"]
