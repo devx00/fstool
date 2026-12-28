@@ -199,6 +199,15 @@ pub enum FsKind {
     /// OpenZFS pool, read-only.
     #[cfg(feature = "zfs")]
     Zfs,
+    /// IBM JFS, read-only.
+    #[cfg(feature = "jfs")]
+    Jfs,
+    /// QNX embedded flash filesystem (FFS3), read-only.
+    #[cfg(feature = "qnx-efs")]
+    QnxEfs,
+    /// QNX embedded transaction filesystem (ETFS), read-only.
+    #[cfg(feature = "qnx-etfs")]
+    QnxEtfs,
 }
 
 /// The error for a format whose on-disk signature was recognised (or whose
@@ -269,6 +278,8 @@ static READERS: &[ReaderSpec] = &[
     reader!(Reiserfs, "reiserfs", true, reiserfs::Reiserfs),
     #[cfg(feature = "zfs")]
     reader!(Zfs, "zfs", true, zfs::Zfs),
+    #[cfg(feature = "jfs")]
+    reader!(Jfs, "jfs", true, jfs::Jfs),
     // Its superblock may sit at byte 0, overlapping other superblocks'
     // areas, so it yields to every format with a firmer signature.
     #[cfg(feature = "ufs")]
@@ -282,6 +293,11 @@ static READERS: &[ReaderSpec] = &[
     // Signature found by a bounded scan, since a boot prefix may precede it.
     #[cfg(feature = "qnx-ifs")]
     reader!(QnxIfs, "qnx-ifs", false, qnx_ifs::QnxIfs),
+    #[cfg(feature = "qnx-efs")]
+    reader!(QnxEfs, "qnx-efs", false, qnx_efs::QnxEfs),
+    // No magic: recognised by geometry and a file-table record.
+    #[cfg(feature = "qnx-etfs")]
+    reader!(QnxEtfs, "qnx-etfs", false, qnx_etfs::QnxEtfs),
 ];
 
 fn probe_readers(dev: &mut dyn BlockDevice, early: bool) -> Result<Option<FsKind>> {
