@@ -19,28 +19,33 @@
 //! # Ok::<(), fstool::Error>(())
 //! ```
 //!
-//! ## What is supported
+//! ## Two openers
 //!
-//! - **LUKS1** ([`v1`]) and **LUKS2** ([`v2`]) — detected from the version
-//!   field behind the shared `"LUKS\xba\xbe"` magic.
-//! - **Unlock** with a passphrase (every keyslot is tried), or directly
-//!   with a master key via [`LuksBackend::open_with_master_key`].
-//! - **Read and write in place.** Writes stay within the existing payload
-//!   and never touch the header, so a volume opened here can still be
-//!   opened by `cryptsetup`.
-//! - **Format** a fresh volume — see [`format()`].
-//! - Ciphers, modes and IV generators as far as [`crypt`] implements them
-//!   (AES/Camellia/ARIA/SM4 in XTS/CBC/CTR/ECB).
+//! - [`LuksBackend`] reads **and writes** the plain case in place: one
+//!   crypt segment with the header in front of it, no integrity. Writes
+//!   stay within the payload and never touch the header, so the volume
+//!   still opens with `cryptsetup`. [`format()`] creates such a volume.
+//! - [`LuksReader`] ([`open_with`]) is read-only and takes everything
+//!   else cryptsetup can leave behind: detached headers, LUKS2 volumes
+//!   part-way through a re-encryption (several segments, several keys),
+//!   `--integrity` volumes (dm-integrity tags and journal under an
+//!   authenticated cipher, every sector verified), and unlocking by
+//!   passphrase, key file or raw volume key. See [`reader`].
+//!
+//! Both detect **LUKS1** ([`v1`]) and **LUKS2** ([`v2`]) from the version
+//! field behind the shared `"LUKS\xba\xbe"` magic, try every keyslot, and
+//! share the cipher engine in [`crypt`]: aes, serpent, twofish, camellia,
+//! cast5, cast6, blowfish, des3_ede, sm4 and aria, in xts, cbc, ctr, ecb,
+//! lrw, pcbc and adiantum, with every dm-crypt IV generator a LUKS header
+//! can name. Key derivation is PBKDF2 over any hash `purecrypto` has
+//! (sha1, sha2, sha3, ripemd160, whirlpool, blake2, sm3, streebog, …) and
+//! Argon2i/Argon2id.
 //!
 //! ## What is not
 //!
 //! - **Keyslot management** — adding, changing or killing a passphrase on
 //!   an existing volume. [`format()`] writes a single slot 0.
-//! - **`--integrity` volumes**, which put a `dm-integrity` layer under the
-//!   crypt layer, and volumes mid online-re-encryption. Both are refused
-//!   on open rather than misread.
-//! - **Detached headers** (`cryptsetup --header`). The header is expected
-//!   at offset 0 of the device handed in.
+//! - **Writing** anything but the plain case.
 //!
 //! ## IV numbering
 //!
@@ -67,10 +72,16 @@
 //! decrypts to garbage rather than raising an error, exactly as it does
 //! under dm-crypt.
 
+mod adiantum;
+pub mod aead;
 pub mod af;
+mod cast_sbox;
+pub mod ciphers;
 pub mod crypt;
 pub mod format;
 pub mod hash;
+pub mod integrity;
+pub mod reader;
 pub mod v1;
 pub mod v2;
 
@@ -83,6 +94,7 @@ use super::BlockDevice;
 use crypt::SectorCipher;
 
 pub use format::{FormatOpts, KdfChoice, format};
+pub use reader::{LuksReader, OpenOptions, SegmentInfo, open_with};
 
 /// How [`LuksBackend`] numbers payload sectors for the IV generator. See
 /// the module's "IV numbering" section.
@@ -133,6 +145,47 @@ fn default_iv_numbering() -> Option<IvNumbering> {
         2 => Some(IvNumbering::Legacy),
         _ => None,
     }
+}
+
+/// Most PBKDF2 iterations an opener runs on a header's say-so unless told
+/// otherwise (see [`OpenOptions::max_kdf_iterations`]). The count is
+/// 32 bits of untrusted input; cryptsetup's benchmark lands in the low
+/// millions.
+pub const DEFAULT_MAX_KDF_ITERATIONS: u32 = 100_000_000;
+
+/// Largest Argon2 time cost an opener runs on a header's say-so unless
+/// told otherwise (see [`OpenOptions::max_kdf_time_cost`]). cryptsetup
+/// picks single or low double digits.
+pub const DEFAULT_MAX_KDF_TIME_COST: u32 = 10_000;
+
+/// Refuse a LUKS1 header whose KDF costs are over the limit.
+fn check_v1_kdf_cost(h: &v1::Header, max_iterations: u32) -> Result<()> {
+    let n = h.max_iterations();
+    if n > max_iterations {
+        return Err(crate::Error::Unsupported(format!(
+            "luks1: the header asks for {n} PBKDF2 iterations, over the limit of \
+             {max_iterations} (`OpenOptions::max_kdf_iterations`)"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse LUKS2 metadata whose KDF costs are over the limits.
+fn check_v2_kdf_cost(meta: &v2::Metadata, max_iterations: u32, max_time: u32) -> Result<()> {
+    let (pbkdf2, argon2) = meta.max_kdf_cost();
+    if pbkdf2 > max_iterations {
+        return Err(crate::Error::Unsupported(format!(
+            "luks2: the header asks for {pbkdf2} PBKDF2 iterations, over the limit of \
+             {max_iterations} (`OpenOptions::max_kdf_iterations`)"
+        )));
+    }
+    if argon2 > max_time {
+        return Err(crate::Error::Unsupported(format!(
+            "luks2: the header asks for an Argon2 time cost of {argon2}, over the limit of \
+             {max_time} (`OpenOptions::max_kdf_time_cost`)"
+        )));
+    }
+    Ok(())
 }
 
 /// Which on-disk format a volume uses.
@@ -380,6 +433,7 @@ impl<B: BlockDevice> LuksBackend<B> {
         let mut raw = vec![0u8; v1::PHDR_BYTES];
         dev.read_at(0, &mut raw)?;
         let h = v1::Header::decode(&raw)?;
+        check_v1_kdf_cost(&h, DEFAULT_MAX_KDF_ITERATIONS)?;
 
         let mk = if let Some(key) = master_key {
             if key.len() != h.key_bytes as usize {
@@ -416,6 +470,13 @@ impl<B: BlockDevice> LuksBackend<B> {
         };
 
         let payload_offset = h.payload_offset_bytes();
+        if payload_offset == 0 {
+            return Err(crate::Error::Unsupported(
+                "luks1: payload offset is 0 — this is a detached header; open it with \
+                 `luks::open_with` and the data device"
+                    .into(),
+            ));
+        }
         let device_size = dev.total_size();
         if payload_offset >= device_size {
             return Err(crate::Error::InvalidImage(format!(
@@ -446,6 +507,7 @@ impl<B: BlockDevice> LuksBackend<B> {
     ) -> Result<(Header, MasterKey, u64, u64, u64, crypt::CipherSpec, u32)> {
         let (bin, meta) = Self::load_v2_metadata(dev)?;
         meta.check_supported()?;
+        check_v2_kdf_cost(&meta, DEFAULT_MAX_KDF_ITERATIONS, DEFAULT_MAX_KDF_TIME_COST)?;
 
         let (seg_id, seg) = meta.data_segment()?;
         let seg_id = seg_id.to_owned();
@@ -527,67 +589,7 @@ impl<B: BlockDevice> LuksBackend<B> {
     /// Load the authoritative LUKS2 header: of the two copies, the one
     /// with the highest `seqid` whose checksum verifies.
     fn load_v2_metadata(dev: &mut B) -> Result<(v2::BinHeader, v2::Metadata)> {
-        let mut best: Option<(v2::BinHeader, v2::Metadata)> = None;
-        let mut first_error: Option<crate::Error> = None;
-
-        // The primary copy is at 0; the secondary follows it, so its
-        // offset is the primary's own hdr_size. When the primary's binary
-        // header is itself unreadable that number is lost, so the default
-        // 16 KiB is always tried too — otherwise a damaged primary would
-        // take the spare down with it, which is the one thing the spare
-        // exists to prevent.
-        let mut offsets = vec![0u64, v2::DEFAULT_HDR_BYTES];
-        let mut primary_head = [0u8; v2::BIN_HDR_BYTES];
-        if dev.read_at(0, &mut primary_head).is_ok()
-            && let Ok(h) = v2::BinHeader::decode(&primary_head)
-            && !offsets.contains(&h.hdr_size)
-        {
-            offsets.push(h.hdr_size);
-        }
-
-        for off in offsets {
-            match Self::load_v2_copy(dev, off) {
-                Ok((bin, meta)) => {
-                    let better = best.as_ref().is_none_or(|(b, _)| bin.seqid > b.seqid);
-                    if better {
-                        best = Some((bin, meta));
-                    }
-                }
-                Err(e) => {
-                    if first_error.is_none() {
-                        first_error = Some(e);
-                    }
-                }
-            }
-        }
-
-        best.ok_or_else(|| {
-            first_error.unwrap_or_else(|| {
-                crate::Error::InvalidImage("luks2: neither header copy is usable".into())
-            })
-        })
-    }
-
-    fn load_v2_copy(dev: &mut B, offset: u64) -> Result<(v2::BinHeader, v2::Metadata)> {
-        let mut head = [0u8; v2::BIN_HDR_BYTES];
-        dev.read_at(offset, &mut head)?;
-        let bin = v2::BinHeader::decode(&head)?;
-        if bin.hdr_offset != offset {
-            return Err(crate::Error::InvalidImage(format!(
-                "luks2: header copy at {offset} claims to live at {}",
-                bin.hdr_offset
-            )));
-        }
-        let mut region = vec![0u8; bin.hdr_size as usize];
-        dev.read_at(offset, &mut region)?;
-        if !v2::verify_checksum(&bin, &region)? {
-            return Err(crate::Error::InvalidImage(format!(
-                "luks2: header copy at {offset} fails its {} checksum",
-                bin.checksum_alg
-            )));
-        }
-        let meta = v2::Metadata::parse(v2::json_text(&region)?)?;
-        Ok((bin, meta))
+        v2::load(dev)
     }
 
     /// Does a digest that covers `slot_id` *and* `seg_id` accept `mk`?

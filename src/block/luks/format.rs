@@ -530,6 +530,7 @@ fn format_v2<B: BlockDevice>(
 
     let mut meta = v2::Metadata {
         keyslots: Default::default(),
+        other_keyslots: Default::default(),
         tokens: Default::default(),
         segments: Default::default(),
         digests: Default::default(),

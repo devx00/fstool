@@ -526,7 +526,7 @@ dmg-encrypted-recovery = ["dmg-encrypted", "purecrypto/rsa", "purecrypto/der"]
 # `purecrypto` (AES/Camellia/ARIA/SM4 in XTS/CBC/CTR/ECB, PBKDF2,
 # Argon2i/id, SHA-1/2, RIPEMD-160, Whirlpool) — pure-Rust, no foreign
 # code. Gated so a slim build can drop it.
-luks = ["std", "dep:purecrypto", "json"]
+luks = ["std", "dep:purecrypto", "json", "purecrypto/legacy-ciphers"]
 # qcow2 encryption — both `crypt_method` values: 1 (the legacy AES-CBC
 # scheme qemu now reads but no longer creates) and 2 (LUKS, whose header
 # is embedded in the image via the crypto-header extension). Builds on

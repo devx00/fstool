@@ -203,11 +203,9 @@ impl Header {
                 self.key_bytes
             )));
         }
-        if self.payload_offset == 0 {
-            return Err(crate::Error::InvalidImage(
-                "luks1: payload offset is 0 — it would overlap the header".into(),
-            ));
-        }
+        // A payload offset of 0 is legal: it marks a detached header
+        // (`cryptsetup --header`), whose payload starts at the front of a
+        // separate data device.
         if self.mk_digest_iter == 0 {
             return Err(crate::Error::InvalidImage(
                 "luks1: master-key digest iteration count is 0".into(),
@@ -243,6 +241,17 @@ impl Header {
             }
         }
         Ok(())
+    }
+
+    /// The highest PBKDF2 iteration count anywhere in the header — the
+    /// master-key digest's or an enabled keyslot's. An opener compares it
+    /// with its limit before running a KDF an untrusted header sized.
+    pub fn max_iterations(&self) -> u32 {
+        self.slots
+            .iter()
+            .filter(|s| s.is_enabled())
+            .map(|s| s.iterations)
+            .fold(self.mk_digest_iter, u32::max)
     }
 
     /// The `cipher-name` and `cipher-mode` fields joined into the dm-crypt
@@ -462,7 +471,8 @@ mod tests {
 
         let mut bytes = sample().encode();
         bytes[104..108].copy_from_slice(&0u32.to_be_bytes()); // payload at 0
-        assert!(Header::decode(&bytes).is_err());
+        // … is a detached header, not a broken one.
+        assert_eq!(Header::decode(&bytes).unwrap().payload_offset, 0);
     }
 
     #[test]

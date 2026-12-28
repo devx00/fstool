@@ -13,10 +13,18 @@ use purecrypto::hash::HashAlgorithm;
 use crate::Result;
 
 /// Resolve a LUKS hash-spec string. Accepts the canonical `purecrypto`
-/// names and their common spellings (`"sha-256"`, `"sha3_512"`, …), which
-/// is a superset of what cryptsetup writes.
+/// names and their common spellings (`"sha-256"`, `"sha3_512"`, …) plus
+/// cryptsetup's `stribog256`/`stribog512`, a superset of what cryptsetup
+/// writes.
 pub fn parse(name: &str) -> Result<HashAlgorithm> {
-    HashAlgorithm::from_name(name.trim())
+    let name = name.trim();
+    // The kernel and cryptsetup spell GOST R 34.11-2012 "stribog".
+    let canonical = match name {
+        "stribog256" => "streebog256",
+        "stribog512" => "streebog512",
+        other => other,
+    };
+    HashAlgorithm::from_name(canonical)
         .ok_or_else(|| crate::Error::Unsupported(format!("luks: unknown hash `{name}`")))
 }
 
@@ -71,6 +79,13 @@ mod tests {
             "whirlpool",
             "sha3-256",
             "sha3-512",
+            "sha224",
+            "sha384",
+            "blake2b-512",
+            "blake2s-256",
+            "sm3",
+            "stribog256",
+            "stribog512",
         ] {
             assert!(parse(name).is_ok(), "{name} should resolve");
         }

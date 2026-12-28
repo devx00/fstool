@@ -52,12 +52,16 @@
 //! JSON numbers are doubles and would lose precision past 2⁵³ — so the
 //! `u64_str` helpers below do that conversion.
 //!
-//! ## Not implemented
+//! ## Leniency
 //!
-//! `--integrity` volumes (a `dm-integrity` layer under the crypt layer)
-//! and volumes with unmet `requirements` in `config` are rejected on
-//! open: both change the meaning of the payload bytes, and silently
-//! ignoring either would hand back plausible-looking garbage.
+//! A reader has to cope with metadata it does not drive itself. Keyslots
+//! that are not passphrase slots — the `reencrypt` slot of an online
+//! re-encryption, or a KDF this code does not know — are kept aside in
+//! [`Metadata::other_keyslots`] instead of failing the parse, and a
+//! `linear` (plaintext) segment simply has no cipher fields. What each
+//! opener does with segments, requirements and integrity is its own
+//! business: [`super::LuksBackend`] takes only a plain single-segment
+//! volume, [`super::LuksReader`] reads the rest.
 
 use std::collections::BTreeMap;
 
@@ -66,6 +70,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Result;
 use crate::base64;
+use crate::block::BlockDevice;
 
 use super::af;
 use super::crypt::{CipherSpec, SectorCipher};
@@ -254,8 +259,14 @@ pub fn json_text(region: &[u8]) -> Result<&str> {
 /// The LUKS2 JSON metadata document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Metadata {
-    #[serde(default)]
+    /// Passphrase (`luks2`) keyslots, by id.
+    #[serde(default, deserialize_with = "keyslots::deserialize")]
     pub keyslots: BTreeMap<String, KeySlot>,
+    /// Keyslots that are not passphrase slots this code can drive — the
+    /// `reencrypt` bookkeeping slot, or one with an unknown KDF — as raw
+    /// JSON. Not written back by [`to_json`](Self::to_json).
+    #[serde(skip)]
+    pub other_keyslots: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub tokens: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
@@ -340,9 +351,16 @@ pub struct Segment {
     pub offset: u64,
     /// `"dynamic"` (grow to the end of the device) or a byte count.
     pub size: String,
-    #[serde(with = "u64_str")]
+    /// IV sector of the segment's first sector, in 512-byte units. Only
+    /// honoured when the volume has several segments (see the parent
+    /// module). Absent on a `linear` segment.
+    #[serde(default, with = "u64_str")]
     pub iv_tweak: u64,
+    /// dm-crypt cipher string; empty on a `linear` segment.
+    #[serde(default)]
     pub encryption: String,
+    /// Encryption sector size; 0 on a `linear` segment.
+    #[serde(default)]
     pub sector_size: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<serde_json::Value>,
@@ -378,6 +396,24 @@ pub struct Config {
     pub requirements: Option<serde_json::Value>,
 }
 
+/// Keyslots, keeping only the ones that parse as a [`KeySlot`]. The rest
+/// are recovered into [`Metadata::other_keyslots`] by [`Metadata::parse`].
+mod keyslots {
+    use super::KeySlot;
+    use serde::{Deserialize, Deserializer};
+    use std::collections::BTreeMap;
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<String, KeySlot>, D::Error> {
+        let raw = BTreeMap::<String, serde_json::Value>::deserialize(d)?;
+        Ok(raw
+            .into_iter()
+            .filter_map(|(id, v)| serde_json::from_value(v).ok().map(|slot| (id, slot)))
+            .collect())
+    }
+}
+
 /// LUKS2 writes every 64-bit quantity as a decimal *string*, because JSON
 /// numbers are IEEE doubles and would lose precision past 2⁵³.
 mod u64_str {
@@ -397,8 +433,69 @@ mod u64_str {
 impl Metadata {
     /// Parse the JSON metadata document.
     pub fn parse(json: &str) -> Result<Self> {
-        serde_json::from_str(json)
-            .map_err(|e| crate::Error::InvalidImage(format!("luks2: bad JSON metadata: {e}")))
+        let bad = |e: serde_json::Error| {
+            crate::Error::InvalidImage(format!("luks2: bad JSON metadata: {e}"))
+        };
+        let mut raw: serde_json::Value = serde_json::from_str(json).map_err(bad)?;
+        let slots = raw
+            .get_mut("keyslots")
+            .and_then(|k| k.as_object_mut())
+            .map(std::mem::take);
+        let mut meta: Self = serde_json::from_value(raw).map_err(bad)?;
+        for (id, value) in slots.into_iter().flatten() {
+            match serde_json::from_value::<KeySlot>(value.clone()) {
+                Ok(slot) => {
+                    meta.keyslots.insert(id, slot);
+                }
+                Err(_) => {
+                    meta.other_keyslots.insert(id, value);
+                }
+            }
+        }
+        Ok(meta)
+    }
+
+    /// The highest PBKDF2 iteration count and the highest Argon2 time
+    /// cost anywhere in the metadata (digests and passphrase keyslots).
+    /// An opener compares them with its limits before running a KDF an
+    /// untrusted header sized.
+    pub fn max_kdf_cost(&self) -> (u32, u32) {
+        let mut pbkdf2 = self
+            .digests
+            .values()
+            .map(|d| d.iterations)
+            .max()
+            .unwrap_or(0);
+        let mut argon2 = 0;
+        for slot in self.keyslots.values() {
+            match &slot.kdf {
+                Kdf::Pbkdf2 { iterations, .. } => pbkdf2 = pbkdf2.max(*iterations),
+                Kdf::Argon2i { time, .. } | Kdf::Argon2id { time, .. } => {
+                    argon2 = argon2.max(*time)
+                }
+            }
+        }
+        (pbkdf2, argon2)
+    }
+
+    /// Mandatory requirements the metadata declares (`config.requirements`).
+    pub fn requirements(&self) -> Vec<String> {
+        self.requirements_list().unwrap_or_default()
+    }
+
+    /// The segments that make up the device, in order — every segment
+    /// except the `backup-*` copies a re-encryption keeps for recovery.
+    /// Ids are decimal numbers; the device is the segments concatenated
+    /// in numeric order.
+    pub fn active_segments(&self) -> Vec<(&str, &Segment)> {
+        let mut v: Vec<(u64, &str, &Segment)> = self
+            .segments
+            .iter()
+            .filter(|(_, s)| !s.flags.iter().any(|f| f.starts_with("backup-")))
+            .map(|(id, s)| (id.parse::<u64>().unwrap_or(u64::MAX), id.as_str(), s))
+            .collect();
+        v.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        v.into_iter().map(|(_, id, s)| (id, s)).collect()
     }
 
     /// Serialise back to compact JSON — the form cryptsetup writes.
@@ -462,7 +559,8 @@ impl Segment {
     pub fn cipher_spec(&self, key_bytes: usize) -> Result<CipherSpec> {
         if let Some(integ) = &self.integrity {
             return Err(crate::Error::Unsupported(format!(
-                "luks2: segment uses dm-integrity ({integ}), which fstool does not implement"
+                "luks2: segment uses dm-integrity ({integ}); open it read-only with \
+                 `luks::open_with`"
             )));
         }
         self.validate()?;
@@ -611,9 +709,12 @@ impl KeySlot {
             )));
         }
 
+        // Parse before deriving: `area.key_size` is untrusted, and the
+        // spec rejects any length the cipher does not take before a
+        // buffer of that size is allocated.
+        let spec = CipherSpec::parse(&self.area.encryption, self.area.key_size)?;
         let mut area_key = vec![0u8; self.area.key_size];
         self.kdf.derive(passphrase, &mut area_key)?;
-        let spec = CipherSpec::parse(&self.area.encryption, self.area.key_size)?;
         SectorCipher::new(spec, &area_key, 512)?.decrypt(0, encrypted_material)?;
 
         af::merge(
@@ -666,6 +767,95 @@ impl Digest {
         hash::pbkdf2(alg, mk, salt, iterations, &mut got)?;
         Ok(base64::encode(&got))
     }
+}
+
+/// Load the authoritative LUKS2 header from `dev`: of the two copies,
+/// the one with the highest `seqid` whose checksum verifies.
+pub fn load<D: BlockDevice + ?Sized>(dev: &mut D) -> Result<(BinHeader, Metadata)> {
+    let mut best: Option<(BinHeader, Metadata)> = None;
+    let mut first_error: Option<crate::Error> = None;
+
+    // The primary copy is at 0; the secondary follows it, so its
+    // offset is the primary's own hdr_size. When the primary's binary
+    // header is itself unreadable that number is lost, so every size the
+    // format allows (16 KiB … 4 MiB, in powers of two) is tried —
+    // otherwise a damaged primary would take the spare down with it,
+    // which is the one thing the spare exists to prevent.
+    let mut offsets = vec![0u64];
+    let mut primary_head = [0u8; BIN_HDR_BYTES];
+    if dev.read_at(0, &mut primary_head).is_ok()
+        && let Ok(h) = BinHeader::decode(&primary_head)
+    {
+        offsets.push(h.hdr_size);
+    }
+    for shift in 14..=22 {
+        let off = 1u64 << shift;
+        if !offsets.contains(&off) {
+            offsets.push(off);
+        }
+    }
+
+    for off in offsets {
+        // A spare is only looked for where a spare's magic is.
+        if off != 0 {
+            let mut magic = [0u8; 6];
+            if dev.read_at(off, &mut magic).is_err() || magic != MAGIC_2ND {
+                continue;
+            }
+        }
+        match load_copy(dev, off) {
+            Ok((bin, meta)) => {
+                let better = best.as_ref().is_none_or(|(b, _)| bin.seqid > b.seqid);
+                if better {
+                    best = Some((bin, meta));
+                }
+            }
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+        }
+    }
+
+    best.ok_or_else(|| {
+        first_error.unwrap_or_else(|| {
+            crate::Error::InvalidImage("luks2: neither header copy is usable".into())
+        })
+    })
+}
+
+fn load_copy<D: BlockDevice + ?Sized>(dev: &mut D, offset: u64) -> Result<(BinHeader, Metadata)> {
+    let mut head = [0u8; BIN_HDR_BYTES];
+    dev.read_at(offset, &mut head)?;
+    let bin = BinHeader::decode(&head)?;
+    if bin.hdr_offset != offset {
+        return Err(crate::Error::InvalidImage(format!(
+            "luks2: header copy at {offset} claims to live at {}",
+            bin.hdr_offset
+        )));
+    }
+    // `hdr_size` is untrusted: make sure the device holds that much
+    // before buffering it.
+    if offset
+        .checked_add(bin.hdr_size)
+        .is_none_or(|end| end > dev.total_size())
+    {
+        return Err(crate::Error::InvalidImage(format!(
+            "luks2: header copy at {offset} claims {} bytes, past the end of the device",
+            bin.hdr_size
+        )));
+    }
+    let mut region = vec![0u8; bin.hdr_size as usize];
+    dev.read_at(offset, &mut region)?;
+    if !verify_checksum(&bin, &region)? {
+        return Err(crate::Error::InvalidImage(format!(
+            "luks2: header copy at {offset} fails its {} checksum",
+            bin.checksum_alg
+        )));
+    }
+    let meta = Metadata::parse(json_text(&region)?)?;
+    Ok((bin, meta))
 }
 
 fn u64_be(buf: &[u8], off: usize) -> u64 {
