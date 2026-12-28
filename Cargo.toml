@@ -169,6 +169,8 @@ filesystems = [
     "wim",
     "minix",
     "spiffs",
+    "reiserfs",
+    "qnx-ifs",
     "affs",
     "apfs",
     "archive",
