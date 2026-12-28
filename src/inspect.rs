@@ -214,6 +214,9 @@ pub enum FsKind {
     /// QNX6 (Power-Safe) filesystem, read-only.
     #[cfg(feature = "qnx6")]
     Qnx6,
+    /// YAFFS1 / YAFFS2 NAND image, read-only.
+    #[cfg(feature = "yaffs")]
+    Yaffs,
 }
 
 /// The error for a format whose on-disk signature was recognised (or whose
@@ -309,6 +312,9 @@ static READERS: &[ReaderSpec] = &[
     // No magic: recognised by the shape of its root directory entry.
     #[cfg(feature = "qnx4")]
     reader!(Qnx4, "qnx4", false, qnx4::Qnx4),
+    // No magic and the costliest probe (it tries many geometries): last.
+    #[cfg(feature = "yaffs")]
+    reader!(Yaffs, "yaffs", false, yaffs::Yaffs),
 ];
 
 fn probe_readers(dev: &mut dyn BlockDevice, early: bool) -> Result<Option<FsKind>> {

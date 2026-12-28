@@ -77,6 +77,7 @@ compile_error!(
         feature = "qnx-etfs",
         feature = "qnx4",
         feature = "qnx6",
+        feature = "yaffs",
         feature = "affs",
         feature = "apfs",
         feature = "archive",

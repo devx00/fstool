@@ -178,6 +178,7 @@ filesystems = [
     "qnx-etfs",
     "qnx4",
     "qnx6",
+    "yaffs",
     "affs",
     "apfs",
     "archive",
