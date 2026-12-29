@@ -8,10 +8,8 @@
 //! subvolume can be opened by id or path. Inline and regular extents may
 //! be compressed with zlib, LZO or zstd.
 //!
-//! Superblock and tree block checksums (CRC32C, xxHash64, SHA-256,
-//! BLAKE2b) are verified on access. Data checksums are not. An
-//! unreplayed tree log is ignored, so the volume reads as of its last
-//! full commit.
+//! Superblock, tree block and data checksums are verified on access.
+//! Valid pending tree logs are replayed as read-only overlays.
 
 use crate::block::BlockDevice;
 use crate::fs::{DirEntry, EntryKind, FileAttrs, StatFs, XattrPair};
@@ -49,6 +47,7 @@ const FIRST_FREE: u64 = 256;
 const LAST_FREE: u64 = u64::MAX - 256;
 /// Longest chain of path components followed when naming a subvolume.
 const MAX_DEPTH: usize = 4096;
+const LOG_OBJECTID: u64 = u64::MAX - 5;
 const METADATA_UUID: u64 = 1 << 10;
 /// Mixed backrefs, default subvolume, mixed groups, LZO and zstd
 /// compression, big metadata, extended refs, RAID5/6, skinny metadata,
@@ -178,6 +177,7 @@ struct Inode {
     tree: Tree,
     id: u64,
     attrs: FileAttrs,
+    nodatasum: bool,
 }
 
 /// Where a directory entry leads.
@@ -192,6 +192,7 @@ enum Target {
 pub struct Btrfs {
     trees: Trees,
     roots: Root,
+    csum_root: Root,
     top: Tree,
     default: u64,
     total: u64,
@@ -241,15 +242,84 @@ impl Btrfs {
             generation: le64(&sb, 164),
         };
         trees.load_chunks(dev, chunk_root)?;
+        let root_tree = Root {
+            addr: le64(&sb, 80),
+            level: sb[198],
+            generation: le64(&sb, 72),
+        };
+        let log_addr = le64(&sb, 96);
+        if log_addr != 0 {
+            let log_tree = Root {
+                addr: log_addr,
+                generation: u64::MAX,
+                level: sb[200],
+            };
+            let mut log_roots = Vec::new();
+            trees.walk(
+                dev,
+                log_tree,
+                Key(LOG_OBJECTID, ROOT_ITEM, 0),
+                Key(LOG_OBJECTID, ROOT_ITEM, u64::MAX),
+                &mut |key, item| {
+                    if key.2 != TOP_LEVEL && key.2 < FIRST_FREE {
+                        return Err(invalid("invalid subvolume id in tree log"));
+                    }
+                    if item.len() < 239 {
+                        return Err(invalid("short tree-log root item"));
+                    }
+                    log_roots.push((
+                        key.2,
+                        Root {
+                            addr: le64(item, 176),
+                            generation: u64::MAX,
+                            level: item[238],
+                        },
+                    ));
+                    Ok(true)
+                },
+            )?;
+            if log_roots.is_empty() {
+                return Err(invalid("tree log has no subvolume roots"));
+            }
+            for (id, log) in log_roots {
+                let (_, committed) = trees
+                    .last(
+                        dev,
+                        root_tree,
+                        Key(id, ROOT_ITEM, 0),
+                        Key(id, ROOT_ITEM, u64::MAX),
+                    )?
+                    .ok_or_else(|| {
+                        invalid(&format!("tree log names missing subvolume root {id}"))
+                    })?;
+                if committed.len() < 239 {
+                    return Err(invalid("short committed root item for tree log"));
+                }
+                trees.install_log(dev, le64(&committed, 176), log)?;
+            }
+        }
+        let csum_item = trees
+            .last(
+                dev,
+                root_tree,
+                Key(7, ROOT_ITEM, 0),
+                Key(7, ROOT_ITEM, u64::MAX),
+            )?
+            .map(|(_, item)| item)
+            .ok_or_else(|| invalid("missing checksum tree root"))?;
+        if csum_item.len() < 239 {
+            return Err(invalid("short checksum tree root"));
+        }
+        let csum_root = Root {
+            addr: le64(&csum_item, 176),
+            generation: le64(&csum_item, 160),
+            level: csum_item[238],
+        };
         let label = sb[299..555].split(|&b| b == 0).next().unwrap_or_default();
         let mut fs = Self {
             trees,
-            roots: Root {
-                addr: le64(&sb, 80),
-                level: sb[198],
-                generation: le64(&sb, 72),
-            },
-            // Replaced by `set_subvolume` below before `fs` is returned.
+            roots: root_tree,
+            csum_root,
             top: Tree {
                 id: 0,
                 root: chunk_root,
@@ -537,7 +607,12 @@ impl Btrfs {
             },
             inode: inode_number(id),
         };
-        Ok(Inode { tree, id, attrs })
+        Ok(Inode {
+            tree,
+            id,
+            attrs,
+            nodatasum: le64(&b, 64) & 1 != 0,
+        })
     }
 
     /// Resolve a directory entry's location key to the inode it names,
@@ -559,6 +634,7 @@ impl Btrfs {
                         tree,
                         id: EMPTY_SUBVOLUME_DIR,
                         attrs,
+                        nodatasum: false,
                     });
                 }
                 let tree = self.tree(dev, id)?;
@@ -599,17 +675,13 @@ impl Btrfs {
                 return Err(Error::InvalidArgument("btrfs: expected directory".into()));
             }
             ancestors.insert((inode.tree.id, inode.id));
-            let key = Key(inode.id, DIR_ITEM, name_hash(part.as_bytes()));
             let mut found = None;
-            if let Some(item) = self.trees.item(dev, inode.tree.root, key)? {
-                // Names whose hashes collide share one item.
-                entries(&item, |location, name, _| {
-                    if name == part.as_bytes() {
-                        found = Some(child(inode.id, location, name)?);
-                    }
-                    Ok(())
-                })?;
-            }
+            self.children(dev, &inode, |name, target| {
+                if name == part.as_bytes() {
+                    found = Some(target);
+                }
+                Ok(())
+            })?;
             let target =
                 found.ok_or_else(|| Error::InvalidArgument(format!("btrfs: missing {path:?}")))?;
             inode = self.target(dev, inode.tree, target)?;

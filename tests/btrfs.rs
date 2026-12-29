@@ -574,18 +574,45 @@ mod fixtures {
     }
 
     #[test]
-    fn unreplayed_tree_log_reads_the_last_commit() {
+    fn tree_log_replays_fsynced_file() {
         let mut dev = single("log");
-        // The fixture really carries a log root.
         let log_root = u64::from_le_bytes(dev.blocks[&65536][96..104].try_into().unwrap());
         assert_ne!(log_root, 0);
         let fs = Btrfs::open(&mut dev).unwrap();
-        assert_eq!(names(&fs, &mut dev, "/"), ["committed.txt"]);
+        assert_eq!(names(&fs, &mut dev, "/"), ["committed.txt", "fsynced.txt"]);
         assert_eq!(read(&fs, &mut dev, "/committed.txt"), text(50, 5000));
+        assert_eq!(read(&fs, &mut dev, "/fsynced.txt"), b"only in the log\n");
     }
 
-    /// Open a member set with `primary` passed per call and the members
-    /// in `others` supplied through the options.
+    #[test]
+    fn corrupted_committed_file_data_fails_checksum_verification() {
+        let mut dev = single("codecs");
+        let expected = noise(20, 100000);
+        let needle = &expected[..64];
+        let corrupted = dev.blocks.values_mut().any(|block| {
+            if let Some(at) = block
+                .windows(needle.len())
+                .position(|bytes| bytes == needle)
+            {
+                block[at] ^= 0x80;
+                true
+            } else {
+                false
+            }
+        });
+        assert!(corrupted, "fixture data not found in physical blocks");
+        let fs = Btrfs::open(&mut dev).unwrap();
+        let mut reader = fs.open_file_reader(&mut dev, "/plain/noise.bin").unwrap();
+        let mut out = Vec::new();
+        assert!(reader.read_to_end(&mut out).is_err());
+    }
+
+    #[test]
+    fn corrupted_log_root_fails_closed() {
+        let mut dev = single("log");
+        dev.blocks.get_mut(&65536).unwrap()[96] ^= 0x40;
+        assert!(Btrfs::open(&mut dev).is_err());
+    }
     fn open_set(
         devs: &[Sparse],
         primary: usize,

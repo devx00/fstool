@@ -39,6 +39,24 @@ impl Checksum {
             Self::Blake2b => *stored == purecrypto::hash::blake2b256(body),
         }
     }
+
+    /// Btrfs data checksum size.
+    pub(super) fn size(self) -> usize {
+        match self {
+            Self::Crc32c => 4,
+            Self::XxHash64 => 8,
+            Self::Sha256 | Self::Blake2b => 32,
+        }
+    }
+
+    pub(super) fn data_matches(self, expected: &[u8], data: &[u8]) -> bool {
+        match self {
+            Self::Crc32c => expected == crate::crc::crc32c(data).to_le_bytes(),
+            Self::XxHash64 => expected == xxh64(data).to_le_bytes(),
+            Self::Sha256 => expected == purecrypto::hash::sha256(data),
+            Self::Blake2b => expected == purecrypto::hash::blake2b256(data),
+        }
+    }
 }
 
 const P1: u64 = 0x9E37_79B1_85EB_CA87;

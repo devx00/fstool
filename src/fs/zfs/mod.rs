@@ -462,6 +462,19 @@ pub fn probe(dev: &mut dyn BlockDevice) -> Result<bool> {
     vdev::probe(dev)
 }
 
+/// Read the (pool GUID, leaf vdev GUID) from this member's newest valid label.
+/// Unlike opening the pool, this does not require any other devices to be present.
+pub fn member_identity(dev: &mut dyn BlockDevice) -> Result<Option<(u64, u64)>> {
+    if !probe(dev)? {
+        return Ok(None);
+    }
+    let labels = vdev::read_labels(dev);
+    Ok(labels
+        .iter()
+        .max_by_key(|label| label.nv.u64("txg").unwrap_or(0))
+        .and_then(|label| Some((label.nv.u64("pool_guid")?, label.nv.u64("guid")?))))
+}
+
 /// The best (newest) label of a device and what it says.
 struct DevLabel {
     nv: NvList,

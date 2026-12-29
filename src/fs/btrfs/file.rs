@@ -130,7 +130,13 @@ impl<'a> FileReader<'a> {
                 let addr = addr
                     .checked_add(off)
                     .ok_or_else(|| invalid("extent address overflow"))?;
-                self.fs.trees.read_data(self.dev, addr, buf)?;
+                if !self.inode.nodatasum {
+                    self.fs
+                        .trees
+                        .read_checked_data(self.dev, self.fs.csum_root, addr, buf)?;
+                } else {
+                    self.fs.trees.read_data(self.dev, addr, buf)?;
+                }
             }
             Body::InlineEncoded { codec, data, ram } => {
                 if self.decoded.is_none() {
@@ -147,7 +153,16 @@ impl<'a> FileReader<'a> {
             } => {
                 if self.decoded.is_none() {
                     let mut data = vec![0; *stored as usize];
-                    self.fs.trees.read_data(self.dev, *addr, &mut data)?;
+                    if self.inode.nodatasum {
+                        self.fs.trees.read_data(self.dev, *addr, &mut data)?;
+                    } else {
+                        self.fs.trees.read_checked_data(
+                            self.dev,
+                            self.fs.csum_root,
+                            *addr,
+                            &mut data,
+                        )?;
+                    }
                     self.decoded = Some(decode_extent(*codec, &data, *ram, self.fs.sector_size())?);
                 }
                 copy(self.decoded.as_deref().unwrap_or_default(), skip + off, buf);

@@ -12,6 +12,7 @@ const HEADER: usize = 101;
 const ITEM: usize = 25;
 const KEY_PTR: usize = 33;
 const CHUNK_ITEM: u8 = 228;
+const CSUM_OBJECTID: u64 = u64::MAX - 9;
 const SYSTEM_ARRAY: usize = 811;
 /// Verified tree blocks kept resident, in bytes.
 const CACHE_BYTES: usize = 4 << 20;
@@ -32,6 +33,7 @@ impl Key {
 pub(super) struct Root {
     pub addr: u64,
     pub level: u8,
+    /// `u64::MAX` means no expected generation is available for this root.
     pub generation: u64,
 }
 
@@ -49,9 +51,17 @@ pub(super) struct Trees {
     pub node: u32,
     pub volume: Volume,
     csum: Checksum,
-    /// The fsid tree block headers carry (the metadata UUID).
     fsid: [u8; 16],
     cache: Mutex<HashMap<u64, Arc<Vec<u8>>>>,
+    logs: Mutex<HashMap<u64, LogOverlay>>,
+}
+
+#[derive(Clone)]
+struct LogOverlay {
+    items: std::collections::BTreeMap<Key, Vec<u8>>,
+    dir_ranges: Vec<(u64, u64, u64)>,
+    extent_ranges: Vec<(u64, u64, u64)>,
+    inode_sizes: HashMap<u64, u64>,
 }
 
 impl Trees {
@@ -66,6 +76,7 @@ impl Trees {
             csum,
             fsid,
             cache: Mutex::new(HashMap::new()),
+            logs: Mutex::new(HashMap::new()),
         };
         if !trees.sector.is_power_of_two()
             || !trees.node.is_power_of_two()
@@ -123,6 +134,185 @@ impl Trees {
     pub fn read_data(&self, dev: &mut dyn BlockDevice, addr: u64, buf: &mut [u8]) -> Result<()> {
         self.volume.read(dev, addr, buf, DATA, 0)
     }
+    /// Read data and verify every covered sector against the checksum tree.
+    pub fn read_checked_data(
+        &self,
+        dev: &mut dyn BlockDevice,
+        csum_root: Root,
+        addr: u64,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let sector = u64::from(self.sector);
+        let end = addr
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| invalid("data range overflow"))?;
+        let mut logical = addr / sector * sector;
+        let mut output = 0usize;
+        while logical < end {
+            let mut block = vec![0; self.sector as usize];
+            self.volume.read(dev, logical, &mut block, DATA, 0)?;
+            let (key, sums) = self
+                .last(
+                    dev,
+                    csum_root,
+                    Key(CSUM_OBJECTID, 128, 0),
+                    Key(CSUM_OBJECTID, 128, logical),
+                )?
+                .ok_or_else(|| invalid("missing data checksum"))?;
+            let width = self.csum.size();
+            let delta = logical
+                .checked_sub(key.2)
+                .ok_or_else(|| invalid("invalid checksum range"))?;
+            if !delta.is_multiple_of(sector) {
+                return Err(invalid("unaligned checksum range"));
+            }
+            let index =
+                usize::try_from(delta / sector).map_err(|_| invalid("checksum index overflow"))?;
+            let off = index
+                .checked_mul(width)
+                .ok_or_else(|| invalid("checksum index overflow"))?;
+            let expected = sums
+                .get(off..off + width)
+                .ok_or_else(|| invalid("missing data checksum"))?;
+            if !self.csum.data_matches(expected, &block) {
+                return Err(invalid("data checksum mismatch"));
+            }
+            let from = addr.max(logical);
+            let sector_end = logical
+                .checked_add(sector)
+                .ok_or_else(|| invalid("data sector overflow"))?;
+            let to = end.min(sector_end);
+            let n = usize::try_from(to - from).map_err(|_| invalid("data range overflow"))?;
+            let skip =
+                usize::try_from(from - logical).map_err(|_| invalid("data offset overflow"))?;
+            buf[output..output + n].copy_from_slice(&block[skip..skip + n]);
+            output += n;
+            logical = sector_end;
+        }
+        Ok(())
+    }
+    /// Read a validated per-subvolume log tree into a bounded overlay.
+    pub fn install_log(
+        &self,
+        dev: &mut dyn BlockDevice,
+        committed_addr: u64,
+        log: Root,
+    ) -> Result<()> {
+        let mut items = std::collections::BTreeMap::new();
+        let mut bytes = 0usize;
+        self.walk_base(
+            dev,
+            log,
+            Key(0, 0, 0),
+            Key(u64::MAX, u8::MAX, u64::MAX),
+            &mut |key, item| {
+                bytes = bytes
+                    .checked_add(item.len())
+                    .ok_or_else(|| unsupported("tree log too large"))?;
+                if items.len() >= 1_000_000 || bytes > 64 << 20 {
+                    return Err(unsupported("tree log exceeds replay limits"));
+                }
+                items.insert(key, item.to_vec());
+                Ok(true)
+            },
+        )?;
+        let inode_refs: Vec<_> = items
+            .iter()
+            .filter(|(key, _)| key.1 == 12)
+            .map(|(key, item)| (*key, item.clone()))
+            .collect();
+        for (key, item) in inode_refs {
+            if item.len() < 10 {
+                return Err(invalid("short tree-log inode reference"));
+            }
+            let index = le64(&item, 0);
+            let name_len = usize::from(le16(&item, 8));
+            let name = item
+                .get(10..10 + name_len)
+                .filter(|_| name_len > 0 && name_len <= 255)
+                .ok_or_else(|| invalid("invalid tree-log inode reference name"))?;
+            let inode = items
+                .get(&Key(key.0, 1, 0))
+                .ok_or_else(|| invalid("tree-log inode reference lacks inode item"))?;
+            if inode.len() < 160 {
+                return Err(invalid("short tree-log inode item"));
+            }
+            let mode = le32(inode, 52) & 0o170000;
+            let file_type = match mode {
+                0o100000 => 1,
+                0o040000 => 2,
+                0o020000 => 3,
+                0o060000 => 4,
+                0o010000 => 5,
+                0o140000 => 6,
+                0o120000 => 7,
+                _ => return Err(invalid("invalid tree-log inode mode")),
+            };
+            let mut dir_item = Vec::with_capacity(30 + name_len);
+            dir_item.extend_from_slice(&key.0.to_le_bytes());
+            dir_item.push(1);
+            dir_item.extend_from_slice(&0u64.to_le_bytes());
+            dir_item.extend_from_slice(&0u64.to_le_bytes());
+            dir_item.extend_from_slice(&0u16.to_le_bytes());
+            dir_item.extend_from_slice(&(name_len as u16).to_le_bytes());
+            dir_item.push(file_type);
+            dir_item.extend_from_slice(name);
+            items.entry(Key(key.2, 96, index)).or_insert(dir_item);
+        }
+        let mut overlay = LogOverlay {
+            items,
+            dir_ranges: Vec::new(),
+            extent_ranges: Vec::new(),
+            inode_sizes: HashMap::new(),
+        };
+        for (&key, item) in &overlay.items {
+            if key.1 == 1 {
+                if item.len() < 160 {
+                    return Err(invalid("short tree-log inode item"));
+                }
+                overlay.inode_sizes.insert(key.0, le64(item, 16));
+            } else if key.1 == 72 {
+                if item.len() < 8 {
+                    return Err(invalid("short tree-log directory range"));
+                }
+                let end = le64(item, 0);
+                if end < key.2 {
+                    return Err(invalid("invalid tree-log directory range"));
+                }
+                overlay.dir_ranges.push((key.0, key.2, end));
+            } else if key.1 == 84 || key.1 == 96 {
+                super::entries(item, |_, _, _| Ok(()))?;
+            } else if key.1 == 108 {
+                overlay
+                    .extent_ranges
+                    .push((key.0, key.2, logged_extent_end(key.2, item)?));
+            }
+        }
+        self.logs
+            .lock()
+            .map_err(|_| invalid("tree-log overlay lock poisoned"))?
+            .insert(committed_addr, overlay);
+        Ok(())
+    }
+
+    fn walk_base(
+        &self,
+        dev: &mut dyn BlockDevice,
+        root: Root,
+        lo: Key,
+        hi: Key,
+        visit: &mut dyn FnMut(Key, &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let expect = Expect {
+            root,
+            first: None,
+            below: None,
+        };
+        self.descend(dev, &expect, lo, hi, visit).map(|_| ())
+    }
 
     /// Fetch a tree block, trying every copy until one passes its
     /// checksum and header checks.
@@ -172,8 +362,17 @@ impl Trees {
                 buf
             }
         };
-        if le64(&buf, 80) != root.generation || buf[100] != root.level {
-            return Err(invalid("tree block generation or level mismatch"));
+        if (root.generation != u64::MAX && le64(&buf, 80) != root.generation)
+            || buf[100] != root.level
+        {
+            return Err(invalid(&format!(
+                "tree block generation or level mismatch at {}: expected {}/{}, found {}/{}",
+                root.addr,
+                root.generation,
+                root.level,
+                le64(&buf, 80),
+                buf[100]
+            )));
         }
         Ok(buf)
     }
@@ -196,35 +395,15 @@ impl Trees {
         lo: Key,
         hi: Key,
     ) -> Result<Option<(Key, Vec<u8>)>> {
-        let mut expect = Expect {
-            root,
-            first: None,
-            below: None,
-        };
-        loop {
-            let buf = self.block(dev, &expect)?;
-            let node = Node::parse(&buf, &expect)?;
-            // The last entry at or below `hi`; keys ascend.
-            let mut found = None;
-            for i in 0..node.count {
-                if node.key(i)? > hi {
-                    break;
-                }
-                found = Some(i);
-            }
-            let Some(i) = found else {
-                return Ok(None);
-            };
-            if node.leaf {
-                let key = node.key(i)?;
-                return Ok((key >= lo).then(|| (key, node.payload(i).to_vec())));
-            }
-            expect = node.child(i)?;
-        }
+        let mut found = None;
+        self.walk(dev, root, lo, hi, &mut |key, item| {
+            found = Some((key, item.to_vec()));
+            Ok(true)
+        })?;
+        Ok(found)
     }
 
-    /// Visit every item with a key in `lo..=hi` in ascending order
-    /// until `visit` returns `false`.
+    /// Visit effective items in the committed tree plus the validated log.
     pub fn walk(
         &self,
         dev: &mut dyn BlockDevice,
@@ -233,12 +412,82 @@ impl Trees {
         hi: Key,
         visit: &mut dyn FnMut(Key, &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let expect = Expect {
-            root,
-            first: None,
-            below: None,
+        let Some(overlay) = self
+            .logs
+            .lock()
+            .map_err(|_| invalid("tree-log overlay lock poisoned"))?
+            .get(&root.addr)
+            .cloned()
+        else {
+            return self.walk_base(dev, root, lo, hi, visit);
         };
-        self.descend(dev, &expect, lo, hi, visit).map(|_| ())
+        let mut effective = std::collections::BTreeMap::new();
+        self.walk_base(dev, root, lo, hi, &mut |key, item| {
+            effective.insert(key, item.to_vec());
+            Ok(true)
+        })?;
+        let old_extents: Vec<_> = effective
+            .iter()
+            .filter(|(key, _)| key.1 == 108 && !overlay.items.contains_key(key))
+            .map(|(key, item)| (*key, item.clone()))
+            .collect();
+        for (key, item) in old_extents {
+            effective.remove(&key);
+            let end = logged_extent_end(key.2, &item)?;
+            let mut segments = vec![(key.2, end)];
+            let mut cuts: Vec<(u64, u64)> = overlay
+                .extent_ranges
+                .iter()
+                .filter(|(ino, _, _)| *ino == key.0)
+                .map(|(_, start, stop)| (*start, *stop))
+                .collect();
+            if let Some(size) = overlay.inode_sizes.get(&key.0) {
+                cuts.push((*size, u64::MAX));
+            }
+            for (start, stop) in cuts {
+                segments = segments
+                    .into_iter()
+                    .flat_map(|(from, to)| {
+                        if start >= to || stop <= from {
+                            vec![(from, to)]
+                        } else {
+                            let mut keep = Vec::with_capacity(2);
+                            if from < start {
+                                keep.push((from, start));
+                            }
+                            if stop < to {
+                                keep.push((stop, to));
+                            }
+                            keep
+                        }
+                    })
+                    .collect();
+            }
+            for (from, to) in segments {
+                if from < to {
+                    let (trimmed_key, trimmed) = trim_extent(key, &item, from, to)?;
+                    if trimmed_key >= lo && trimmed_key <= hi {
+                        effective.insert(trimmed_key, trimmed);
+                    }
+                }
+            }
+        }
+        for (&key, item) in &overlay.items {
+            if key >= lo && key <= hi {
+                effective.insert(key, item.clone());
+            }
+        }
+        effective.retain(|key, _| {
+            !overlay.dir_ranges.iter().any(|(dir, start, end)| {
+                key.1 == 96 && *dir == key.0 && (*start..=*end).contains(&key.2)
+            }) || overlay.items.contains_key(key)
+        });
+        for (key, item) in effective {
+            if !visit(key, &item)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     // Recursion depth is bounded by the level, at most 7. The first-key
@@ -271,6 +520,65 @@ impl Trees {
         }
         Ok(true)
     }
+}
+
+fn logged_extent_end(start: u64, item: &[u8]) -> Result<u64> {
+    if item.len() < 21 {
+        return Err(invalid("short tree-log extent"));
+    }
+    let len = match item[20] {
+        0 => le64(item, 8),
+        1 | 2 if item.len() >= 53 => le64(item, 45),
+        _ => return Err(invalid("invalid tree-log extent")),
+    };
+    start
+        .checked_add(len)
+        .filter(|end| *end > start)
+        .ok_or_else(|| invalid("invalid tree-log extent range"))
+}
+
+fn trim_extent(key: Key, item: &[u8], start: u64, end: u64) -> Result<(Key, Vec<u8>)> {
+    let old_end = logged_extent_end(key.2, item)?;
+    if start < key.2 || end > old_end || start >= end {
+        return Err(invalid("invalid tree-log extent split"));
+    }
+    let delta = start - key.2;
+    let len = end - start;
+    let mut trimmed = item.to_vec();
+    match item[20] {
+        0 if item[16] == 0 => {
+            let from = 21usize
+                .checked_add(
+                    usize::try_from(delta).map_err(|_| invalid("inline extent offset overflow"))?,
+                )
+                .ok_or_else(|| invalid("inline extent offset overflow"))?;
+            let to = from
+                .checked_add(
+                    usize::try_from(len).map_err(|_| invalid("inline extent length overflow"))?,
+                )
+                .ok_or_else(|| invalid("inline extent length overflow"))?;
+            let payload = item
+                .get(from..to)
+                .ok_or_else(|| invalid("short inline extent data"))?;
+            trimmed.truncate(21);
+            trimmed[8..16].copy_from_slice(&len.to_le_bytes());
+            trimmed.extend_from_slice(payload);
+        }
+        0 => {
+            return Err(unsupported(
+                "cannot split compressed inline tree-log extent",
+            ));
+        }
+        1 | 2 if item.len() >= 53 => {
+            let extent_offset = le64(item, 37)
+                .checked_add(delta)
+                .ok_or_else(|| invalid("extent offset overflow"))?;
+            trimmed[37..45].copy_from_slice(&extent_offset.to_le_bytes());
+            trimmed[45..53].copy_from_slice(&len.to_le_bytes());
+        }
+        _ => return Err(invalid("invalid tree-log extent split")),
+    }
+    Ok((Key(key.0, key.1, start), trimmed))
 }
 
 /// A tree block whose entry table has been validated.

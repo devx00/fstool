@@ -1278,6 +1278,12 @@ fn multiple_top_level_vdevs() {
     // Two data vdevs and a log device; the log is not needed.
     for (first, second) in [("multi0", "multi1"), ("multi1", "multi0")] {
         let mut dev = Sparse::load(first);
+        let (pool, leaf) = zfs::member_identity(&mut dev).unwrap().unwrap();
+        let (other_pool, other_leaf) = zfs::member_identity(&mut Sparse::load(second))
+            .unwrap()
+            .unwrap();
+        assert_eq!(other_pool, pool);
+        assert_ne!(other_leaf, leaf);
         let mut fs = Zfs::open_with(
             &mut dev,
             Options {
@@ -1287,6 +1293,7 @@ fn multiple_top_level_vdevs() {
         )
         .unwrap();
         assert_eq!(fs.pool_name(), "multi");
+        assert_eq!(fs.pool_guid(), pool);
         assert!(fs.missing_devices().is_empty());
         check_pop(&mut fs, &mut dev, "multi");
         for i in 1..=6 {
